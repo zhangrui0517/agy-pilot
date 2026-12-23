@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="CLI Orchestrator">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4F46E5"/>
+      <stop offset="0.55" stop-color="#2563EB"/>
+      <stop offset="1" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="40" y1="40" x2="88" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#DBEAFE"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="104" height="104" rx="26" fill="url(#bg)"/>
+  <circle cx="64" cy="64" r="16" fill="url(#accent)"/>
+  <circle cx="64" cy="64" r="6" fill="#1D4ED8"/>
+  <circle cx="36" cy="36" r="9" fill="#FFFFFF" fill-opacity="0.95"/>
+  <circle cx="92" cy="36" r="9" fill="#FFFFFF" fill-opacity="0.95"/>
+  <circle cx="36" cy="92" r="9" fill="#FFFFFF" fill-opacity="0.95"/>
+  <circle cx="92" cy="92" r="9" fill="#FFFFFF" fill-opacity="0.95"/>
+  <path d="M42 42 L54 54 M86 42 L74 54 M42 86 L54 74 M86 86 L74 74" stroke="#FFFFFF" stroke-width="5" stroke-linecap="round" fill="none"/>
+</svg>

@@ -27,7 +27,7 @@ test('resolveDataDir priority: explicit flag > PLUGIN_DATA > home fallback', () 
     assert.equal(resolveDataDir(undefined), path.resolve(envDir));
     delete process.env.PLUGIN_DATA;
     const fallback = resolveDataDir('');
-    assert.ok(fallback.endsWith(path.join('.gemini', 'config', 'pilot-data')));
+    assert.ok(fallback.endsWith(path.join('.gemini', 'config', 'agy-pilot-data')));
   } finally {
     if (prev === undefined) delete process.env.PLUGIN_DATA;
     else process.env.PLUGIN_DATA = prev;
@@ -219,7 +219,7 @@ test('setConfig validates inputs and rejects bad values', () => {
   assert.equal(fs.existsSync(path.join(dataDir, 'config.json')), false);
 });
 
-test('project scope writes <workDir>/.agents/pilot.json and overrides global', () => {
+test('project scope writes <workDir>/.agents/agy-pilot.json and overrides global', () => {
   const dataDir = makeTempDir();
   const workDir = makeTempDir();
   setConfig(dataDir, {

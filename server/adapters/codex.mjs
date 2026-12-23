@@ -25,7 +25,7 @@ export const codexAdapter = {
     if (ctx.isResume && !ctx.sessionId) {
       throw new Error('codex resume requires a sessionId.');
     }
-    const tmpDir = createTempDir('pilot-codex-');
+    const tmpDir = createTempDir('agy-pilot-codex-');
     const outFile = path.join(tmpDir, 'last-message.txt');
     const args = [];
     const extraArgs = Array.isArray(ctx.extraArgs) ? ctx.extraArgs : [];

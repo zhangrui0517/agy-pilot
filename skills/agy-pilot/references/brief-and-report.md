@@ -1,6 +1,6 @@
 # 派单简报模板与压缩回传契约
 
-为减少歧义返工并压低总控上下文消耗，每次通过 `dispatch_task` 派发任务时按任务类型选用下方模板，写入临时 UTF-8 文件（如 Windows `%TEMP%\pilot-brief-<slug>.md` 或 POSIX `/tmp/pilot-brief-<slug>.md`），再以 `promptFile` 传入；短任务可直接使用 `prompt` 参数。
+为减少歧义返工并压低总控上下文消耗，每次通过 `dispatch_task` 派发任务时按任务类型选用下方模板，写入临时 UTF-8 文件（如 Windows `%TEMP%\agy-pilot-brief-<slug>.md` 或 POSIX `/tmp/agy-pilot-brief-<slug>.md`），再以 `promptFile` 传入；短任务可直接使用 `prompt` 参数。
 
 > 若当前引擎支持 `readonly` 模式，只读侦察可直接用 `mode: "readonly"`（Claude 映射为 `plan`，Codex 为 `-s read-only`，Gemini 为 `--approval-mode plan`，Aider 为 `--chat-mode ask --dry-run`，OpenCode / Qwen / 自定义 CLI 会自动追加只读约束提示）。以下模板 A 中的“禁止修改”声明依然要写在简报里，形成双重保险。
 

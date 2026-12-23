@@ -1,14 +1,14 @@
 ---
-name: pilot-config
+name: agy-pilot-config
 description: >-
-  Configure Pilot in one step. Handles natural-language requests such as
+  Configure AGY Pilot in one step. Handles natural-language requests such as
   "default to opencode with model anthropic/claude-sonnet-4-5", "switch to
-  codex", "/pilot-config", project-scoped overrides and custom CLI registration.
-  Use when the user runs /pilot-config, wants to switch the default CLI agent
+  codex", "/agy-pilot-config", project-scoped overrides and custom CLI registration.
+  Use when the user runs /agy-pilot-config, wants to switch the default CLI agent
   or default model, or wants to add or remove a custom CLI agent.
 ---
 
-# Pilot 配置
+# AGY Pilot 配置
 
 通过 MCP 工具 `detect_agents`、`get_config`、`set_config`、`register_custom_agent`、`remove_custom_agent` 完成配置。核心目标：**能一句话直达就绝不提问；需要提问时最多 1 轮**。
 
@@ -17,7 +17,7 @@ description: >-
 | 作用域 | 触发条件 | 存储位置 |
 | :--- | :--- | :--- |
 | `global`（默认） | 用户未特别说明 | `${PLUGIN_DATA}/config.json` |
-| `project` | 用户明确提到「当前项目 / 本项目 / 这个仓库」 | `<workDir>/.agents/pilot.json` |
+| `project` | 用户明确提到「当前项目 / 本项目 / 这个仓库」 | `<workDir>/.agents/agy-pilot.json` |
 
 项目级配置覆盖全局配置；写入 `project` 时必须传 `workDir`（当前项目绝对路径）。
 
@@ -42,7 +42,7 @@ description: >-
 - 「清空模型用 CLI 默认」→ `set_config { defaultModel: "" }`
 - 「把 xxx 设为自定义 CLI」→ 见路径 C
 
-## 路径 B：`/pilot-config` 或模糊请求（最多 1 轮）
+## 路径 B：`/agy-pilot-config` 或模糊请求（最多 1 轮）
 
 1. 并行调用 `detect_agents`（不带 `includeModels`，秒级返回）与 `get_config`（如有 `workDir` 一并传入）。
 2. 输出 3~5 行极简现状：已安装引擎（含已注册自定义 CLI）、当前默认引擎、当前默认模型。
@@ -64,7 +64,7 @@ description: >-
 - **删除自定义 CLI**：调用 `remove_custom_agent { id }`；若删除的是默认引擎，说明会自动回退到自动探测。
 - **查看可选模型**：调用 `detect_agents { includeModels: true }` 并列出目标引擎的 `models`。
 - **权限模式 / 推理强度 / 侦察模型**：单次 `set_config`，例如 `{ "agent": "claude", "defaultMode": "readonly", "effort": "high" }` 或 `{ "reconAgent": "claude", "reconModel": "claude-haiku" }`。
-- **项目级覆盖**：`scope: "project"` + `workDir`（写入 `<workDir>/.agents/pilot.json`）。
+- **项目级覆盖**：`scope: "project"` + `workDir`（写入 `<workDir>/.agents/agy-pilot.json`）。
 
 ## 落盘复核与回显
 

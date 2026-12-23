@@ -18,7 +18,7 @@ export function resolveDataDir(explicit) {
     typeof process.env.PLUGIN_DATA === 'string' && process.env.PLUGIN_DATA.trim()
       ? process.env.PLUGIN_DATA.trim()
       : '';
-  const fallback = path.join(os.homedir(), '.gemini', 'config', 'pilot-data');
+  const fallback = path.join(os.homedir(), '.gemini', 'config', 'agy-pilot-data');
   return path.resolve(flagValue || envValue || fallback);
 }
 
@@ -27,7 +27,7 @@ export function globalConfigPath(dataDir) {
 }
 
 export function projectConfigPath(workDir) {
-  return path.join(path.resolve(workDir), '.agents', 'pilot.json');
+  return path.join(path.resolve(workDir), '.agents', 'agy-pilot.json');
 }
 
 export function normalizeConfig(raw) {

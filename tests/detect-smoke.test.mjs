@@ -5,7 +5,7 @@ import { findExecutable } from '../server/exec-utils.mjs';
 import { makeTempDir } from './helpers.mjs';
 
 test('detect_agents reports real local CLI availability', async () => {
-  const exec = createToolExecutor({ dataDir: makeTempDir('pilot-detect-') });
+  const exec = createToolExecutor({ dataDir: makeTempDir('agy-pilot-detect-') });
   const res = await exec.callTool('detect_agents', {});
   assert.equal(res.isError, false);
   const payload = JSON.parse(res.content[0].text);

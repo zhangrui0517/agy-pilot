@@ -1,24 +1,24 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
-  "name": "pilot",
-  "displayName": "Pilot",
+  "name": "agy-pilot",
+  "displayName": "AGY Pilot",
   "version": "0.1.0",
-  "description": "Route coding tasks from Antigravity to external CLI agents (Claude, OpenCode, Codex, Gemini, Aider, Qwen or custom CLIs) with briefs, session reuse and review.",
+  "description": "AGY Pilot routes coding tasks from Antigravity to external CLI agents (Claude, OpenCode, Codex, Gemini, Aider, Qwen or custom CLIs) with briefs, session reuse and review.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Use Pilot to explore this repository with a read-only agent and report a concise map.",
+    "Use AGY Pilot to explore this repository with a read-only agent and report a concise map.",
     "Dispatch this implementation task to my default CLI agent and verify the result.",
-    "Run /pilot-config to choose my default agent and default model."
+    "Run /agy-pilot-config to choose my default agent and default model."
   ],
   "author": {
     "name": "zhangrui0517",
     "url": "https://github.com/zhangrui0517"
   },
-  "homepage": "https://github.com/zhangrui0517/pilot",
-  "repository": "https://github.com/zhangrui0517/pilot",
+  "homepage": "https://github.com/zhangrui0517/agy-pilot",
+  "repository": "https://github.com/zhangrui0517/agy-pilot",
   "license": "MIT",
   "keywords": [
-    "pilot",
+    "agy-pilot",
     "orchestration",
     "multi-agent",
     "mcp",

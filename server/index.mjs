@@ -42,14 +42,14 @@ let cli;
 try {
   cli = parseCliArgs(process.argv.slice(2));
 } catch (err) {
-  process.stderr.write(`[pilot] ${err.message}\n`);
+  process.stderr.write(`[agy-pilot] ${err.message}\n`);
   process.exit(2);
 }
 
 if (cli.help) {
   process.stderr.write(
     'Usage: node server/index.mjs [--data-dir <dir>]\n' +
-      '  --data-dir <dir>   Directory for config.json, sessions.json and logs/ (falls back to PLUGIN_DATA, then ~/.gemini/config/pilot-data)\n'
+      '  --data-dir <dir>   Directory for config.json, sessions.json and logs/ (falls back to PLUGIN_DATA, then ~/.gemini/config/agy-pilot-data)\n'
   );
   process.exit(0);
 }
@@ -59,7 +59,7 @@ const version = readPluginVersion();
 const executor = createToolExecutor({ dataDir, version });
 
 const server = createMcpServer({
-  name: 'pilot',
+  name: 'agy-pilot',
   version,
   definitions: executor.definitions,
   callTool: executor.callTool,
@@ -67,10 +67,10 @@ const server = createMcpServer({
 });
 
 process.on('uncaughtException', (err) => {
-  process.stderr.write(`[pilot] uncaught exception: ${err?.stack || err}\n`);
+  process.stderr.write(`[agy-pilot] uncaught exception: ${err?.stack || err}\n`);
 });
 process.on('unhandledRejection', (err) => {
-  process.stderr.write(`[pilot] unhandled rejection: ${err?.stack || err}\n`);
+  process.stderr.write(`[agy-pilot] unhandled rejection: ${err?.stack || err}\n`);
 });
 process.stdout.on('error', (err) => {
   if (err && err.code === 'EPIPE') process.exit(0);
@@ -80,6 +80,6 @@ server
   .start()
   .then(() => process.exit(0))
   .catch((err) => {
-    process.stderr.write(`[pilot] fatal: ${err?.stack || err}\n`);
+    process.stderr.write(`[agy-pilot] fatal: ${err?.stack || err}\n`);
     process.exit(1);
   });

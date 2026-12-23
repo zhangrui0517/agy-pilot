@@ -8,21 +8,21 @@ async function initialize(server, protocolVersion = '2025-06-18') {
   const res = await server.request('initialize', {
     protocolVersion,
     capabilities: {},
-    clientInfo: { name: 'pilot-tests', version: '1.0.0' },
+    clientInfo: { name: 'agy-pilot-tests', version: '1.0.0' },
   });
   server.notify('notifications/initialized');
   return res;
 }
 
 test('MCP stdio: initialize echo, ping, tools/list, protocol errors and stdout purity', async () => {
-  const dataDir = makeTempDir('pilot-mcp-');
+  const dataDir = makeTempDir('agy-pilot-mcp-');
   const server = startMcpServer({ dataDir });
 
   const init = await initialize(server, '2025-06-18');
   assert.equal(init.jsonrpc, '2.0');
   assert.equal(init.result.protocolVersion, '2025-06-18');
   assert.deepEqual(init.result.capabilities, { tools: { listChanged: false } });
-  assert.equal(init.result.serverInfo.name, 'pilot');
+  assert.equal(init.result.serverInfo.name, 'agy-pilot');
   assert.equal(init.result.serverInfo.version, '0.1.0');
   assert.equal(typeof init.result.instructions, 'string');
 
@@ -88,8 +88,8 @@ test('MCP stdio: initialize echo, ping, tools/list, protocol errors and stdout p
 });
 
 test('MCP stdio: config tools persist global/project settings and validate input', async () => {
-  const dataDir = makeTempDir('pilot-mcp-');
-  const workDir = makeTempDir('pilot-mcp-work-');
+  const dataDir = makeTempDir('agy-pilot-mcp-');
+  const workDir = makeTempDir('agy-pilot-mcp-work-');
   const server = startMcpServer({ dataDir });
   await initialize(server);
 
@@ -167,8 +167,8 @@ test('MCP stdio: config tools persist global/project settings and validate input
 });
 
 test('MCP stdio: register custom agent, dispatch, resume, promptFile and remove', async () => {
-  const dataDir = makeTempDir('pilot-mcp-');
-  const workDir = makeTempDir('pilot-mcp-work-');
+  const dataDir = makeTempDir('agy-pilot-mcp-');
+  const workDir = makeTempDir('agy-pilot-mcp-work-');
   const server = startMcpServer({ dataDir });
   await initialize(server);
 
@@ -243,7 +243,7 @@ test('MCP stdio: register custom agent, dispatch, resume, promptFile and remove'
 });
 
 test('MCP stdio: one set_config call sets defaultAgent and its defaultModel', async () => {
-  const dataDir = makeTempDir('pilot-mcp-');
+  const dataDir = makeTempDir('agy-pilot-mcp-');
   const server = startMcpServer({ dataDir });
   await initialize(server);
 
@@ -271,7 +271,7 @@ test('MCP stdio: one set_config call sets defaultAgent and its defaultModel', as
 });
 
 test('MCP stdio: --data-dir omitted falls back to PLUGIN_DATA', async () => {
-  const dataDir = makeTempDir('pilot-env-');
+  const dataDir = makeTempDir('agy-pilot-env-');
   const server = startMcpServer({ env: { PLUGIN_DATA: dataDir } });
   await initialize(server);
   const cfg = JSON.parse((await server.callTool('get_config', {})).text);

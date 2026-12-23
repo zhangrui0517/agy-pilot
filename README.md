@@ -1,15 +1,15 @@
-# Pilot
+# AGY Pilot
 
 > Antigravity 插件：让 Antigravity 当总控，把重上下文的代码调研、实现、重构与排错交给外部 CLI 智能体执行并验收。
 
-<p align="center"><img src="assets/logo.svg" alt="Pilot" width="128" height="128"></p>
+<p align="center"><img src="assets/logo.svg" alt="AGY Pilot" width="128" height="128"></p>
 
 ## 安装
 
 需要 Node.js 18+，并至少安装一个本地 CLI（或注册自定义 CLI）。
 
 ```bash
-agy plugin install https://github.com/zhangrui0517/pilot
+agy plugin install https://github.com/zhangrui0517/agy-pilot
 ```
 
 ## 配置默认智能体与模型
@@ -22,15 +22,15 @@ agy plugin install https://github.com/zhangrui0517/pilot
 
 **方式 2：一步向导**
 
-输入 `/pilot-config`，在一次性表单里选择默认智能体和默认模型即可。
+输入 `/agy-pilot-config`，在一次性表单里选择默认智能体和默认模型即可。
 
 **方式 3：仅当前项目生效**
 
-说「仅本项目用 claude」或「这个仓库默认用 codex」，会写入 `<项目>/.agents/pilot.json`，覆盖全局配置（全局配置位于 `${PLUGIN_DATA}/config.json`，默认 `~/.gemini/config/pilot-data/config.json`）。
+说「仅本项目用 claude」或「这个仓库默认用 codex」，会写入 `<项目>/.agents/agy-pilot.json`，覆盖全局配置（全局配置位于 `${PLUGIN_DATA}/config.json`，默认 `~/.gemini/config/agy-pilot-data/config.json`）。
 
 ## 日常使用
 
-- 正常提出需求即可：Pilot 会自动把任务派给默认 CLI 智能体，并验收、必要时返工。
+- 正常提出需求即可：AGY Pilot 会自动把任务派给默认 CLI 智能体，并验收、必要时返工。
 - 临时指定引擎或模型：「这次用 opencode 帮我排查登录问题」「用 claude 跑一下这个重构」。
 - 简单问答或极小改动会自动由 Antigravity 直接处理，不派单。
 - 调整权限模式、查看可选模型、增删自定义 CLI 等高级操作，直接说明需求即可。

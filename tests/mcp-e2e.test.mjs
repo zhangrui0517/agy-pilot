@@ -8,21 +8,21 @@ async function initialize(server, protocolVersion = '2025-06-18') {
   const res = await server.request('initialize', {
     protocolVersion,
     capabilities: {},
-    clientInfo: { name: 'cli-orchestrator-tests', version: '1.0.0' },
+    clientInfo: { name: 'pilot-tests', version: '1.0.0' },
   });
   server.notify('notifications/initialized');
   return res;
 }
 
 test('MCP stdio: initialize echo, ping, tools/list, protocol errors and stdout purity', async () => {
-  const dataDir = makeTempDir('cli-orch-mcp-');
+  const dataDir = makeTempDir('pilot-mcp-');
   const server = startMcpServer({ dataDir });
 
   const init = await initialize(server, '2025-06-18');
   assert.equal(init.jsonrpc, '2.0');
   assert.equal(init.result.protocolVersion, '2025-06-18');
   assert.deepEqual(init.result.capabilities, { tools: { listChanged: false } });
-  assert.equal(init.result.serverInfo.name, 'cli-orchestrator');
+  assert.equal(init.result.serverInfo.name, 'pilot');
   assert.equal(init.result.serverInfo.version, '0.1.0');
   assert.equal(typeof init.result.instructions, 'string');
 
@@ -88,8 +88,8 @@ test('MCP stdio: initialize echo, ping, tools/list, protocol errors and stdout p
 });
 
 test('MCP stdio: config tools persist global/project settings and validate input', async () => {
-  const dataDir = makeTempDir('cli-orch-mcp-');
-  const workDir = makeTempDir('cli-orch-mcp-work-');
+  const dataDir = makeTempDir('pilot-mcp-');
+  const workDir = makeTempDir('pilot-mcp-work-');
   const server = startMcpServer({ dataDir });
   await initialize(server);
 
@@ -167,8 +167,8 @@ test('MCP stdio: config tools persist global/project settings and validate input
 });
 
 test('MCP stdio: register custom agent, dispatch, resume, promptFile and remove', async () => {
-  const dataDir = makeTempDir('cli-orch-mcp-');
-  const workDir = makeTempDir('cli-orch-mcp-work-');
+  const dataDir = makeTempDir('pilot-mcp-');
+  const workDir = makeTempDir('pilot-mcp-work-');
   const server = startMcpServer({ dataDir });
   await initialize(server);
 
@@ -242,8 +242,36 @@ test('MCP stdio: register custom agent, dispatch, resume, promptFile and remove'
   assert.equal(closed.parseErrors.length, 0);
 });
 
+test('MCP stdio: one set_config call sets defaultAgent and its defaultModel', async () => {
+  const dataDir = makeTempDir('pilot-mcp-');
+  const server = startMcpServer({ dataDir });
+  await initialize(server);
+
+  const first = await server.callTool('set_config', {
+    defaultAgent: 'claude',
+    defaultModel: 'claude-sonnet-4-5',
+  });
+  assert.equal(first.isError, false, first.text);
+  const cfg1 = JSON.parse(first.text).config;
+  assert.equal(cfg1.effective.defaultAgent, 'claude');
+  assert.equal(cfg1.effective.defaultModels.claude, 'claude-sonnet-4-5');
+
+  const second = await server.callTool('set_config', {
+    defaultAgent: 'opencode',
+    defaultModel: 'anthropic/claude-sonnet-4-5',
+  });
+  assert.equal(second.isError, false, second.text);
+  const cfg2 = JSON.parse(second.text).config;
+  assert.equal(cfg2.effective.defaultAgent, 'opencode');
+  assert.equal(cfg2.effective.defaultModels.opencode, 'anthropic/claude-sonnet-4-5');
+  assert.equal(cfg2.effective.defaultModels.claude, 'claude-sonnet-4-5');
+
+  const closed = await server.close();
+  assert.equal(closed.parseErrors.length, 0);
+});
+
 test('MCP stdio: --data-dir omitted falls back to PLUGIN_DATA', async () => {
-  const dataDir = makeTempDir('cli-orch-env-');
+  const dataDir = makeTempDir('pilot-env-');
   const server = startMcpServer({ env: { PLUGIN_DATA: dataDir } });
   await initialize(server);
   const cfg = JSON.parse((await server.callTool('get_config', {})).text);

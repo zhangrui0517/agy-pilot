@@ -1,23 +1,24 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
-  "name": "cli-orchestrator",
-  "displayName": "CLI Orchestrator",
+  "name": "pilot",
+  "displayName": "Pilot",
   "version": "0.1.0",
-  "description": "Route heavy coding work from Antigravity to external CLI coding agents (Claude Code, OpenCode, Codex, Gemini, Aider, Qwen) or your own custom CLIs, with structured briefs, session reuse, evidence-based review and configurable default agents/models.",
+  "description": "Route coding tasks from Antigravity to external CLI agents (Claude, OpenCode, Codex, Gemini, Aider, Qwen or custom CLIs) with briefs, session reuse and review.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Use CLI Orchestrator to explore this repository with a read-only agent and report a concise map.",
+    "Use Pilot to explore this repository with a read-only agent and report a concise map.",
     "Dispatch this implementation task to my default CLI agent and verify the result.",
-    "Run /orchestrator-config to choose my default agent and default model."
+    "Run /pilot-config to choose my default agent and default model."
   ],
   "author": {
     "name": "zhangrui0517",
     "url": "https://github.com/zhangrui0517"
   },
-  "homepage": "https://github.com/zhangrui0517/cli-orchestrator",
-  "repository": "https://github.com/zhangrui0517/cli-orchestrator",
+  "homepage": "https://github.com/zhangrui0517/pilot",
+  "repository": "https://github.com/zhangrui0517/pilot",
   "license": "MIT",
   "keywords": [
+    "pilot",
     "orchestration",
     "multi-agent",
     "mcp",

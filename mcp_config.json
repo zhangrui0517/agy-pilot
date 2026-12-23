@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "orch": {
+    "core": {
       "command": "node",
       "args": [
         "${PLUGIN_ROOT}/server/index.mjs",

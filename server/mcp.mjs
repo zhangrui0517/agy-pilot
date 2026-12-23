@@ -1,7 +1,7 @@
 import { StringDecoder } from 'node:string_decoder';
 
 export const SERVER_INSTRUCTIONS =
-  'CLI Orchestrator MCP server: route coding tasks to external CLI agents (Claude Code, Codex, OpenCode, Gemini, Qwen, Aider or custom CLIs) via dispatch_task / resume_task, and manage configuration via detect_agents / get_config / set_config / register_custom_agent / remove_custom_agent. Use the cli-orchestrator skill for the full orchestration workflow.';
+  'Pilot MCP server: route coding tasks to external CLI agents (Claude Code, Codex, OpenCode, Gemini, Qwen, Aider or custom CLIs) via dispatch_task / resume_task, and manage configuration via detect_agents / get_config / set_config / register_custom_agent / remove_custom_agent. Use the pilot skill for the full orchestration workflow.';
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -12,7 +12,7 @@ function isPlainObject(v) {
  * Only JSON-RPC frames are ever written to `output`; diagnostics go to `logger` (stderr).
  */
 export function createMcpServer({
-  name = 'cli-orchestrator',
+  name = 'pilot',
   version = '0.1.0',
   definitions = [],
   callTool,
@@ -26,7 +26,7 @@ export function createMcpServer({
     try {
       output.write(`${JSON.stringify(message)}\n`);
     } catch (err) {
-      logger(`[cli-orchestrator] failed to write response: ${err?.message || err}`);
+      logger(`[pilot] failed to write response: ${err?.message || err}`);
     }
   }
 
@@ -131,7 +131,7 @@ export function createMcpServer({
           if (hasId) sendError(id, -32601, `Method not found: ${method}`);
       }
     } catch (err) {
-      logger(`[cli-orchestrator] error handling ${method}: ${err?.stack || err?.message || err}`);
+      logger(`[pilot] error handling ${method}: ${err?.stack || err?.message || err}`);
       if (hasId) {
         const code = typeof err?.code === 'number' && err.code <= -32000 ? err.code : -32603;
         sendError(id, code, err?.message || 'Internal error');
@@ -151,7 +151,7 @@ export function createMcpServer({
       return Promise.resolve();
     }
     return handleMessage(msg).catch((err) => {
-      logger(`[cli-orchestrator] unexpected error: ${err?.stack || err?.message || err}`);
+      logger(`[pilot] unexpected error: ${err?.stack || err?.message || err}`);
     });
   }
 
@@ -201,7 +201,7 @@ export function createMcpServer({
         finish();
       });
       input.on('error', (err) => {
-        logger(`[cli-orchestrator] stdin error: ${err?.message || err}`);
+        logger(`[pilot] stdin error: ${err?.message || err}`);
         finish();
       });
     });

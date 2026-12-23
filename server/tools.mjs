@@ -23,13 +23,13 @@ const AGENT_SETTING_KEYS = ['defaultModel', 'defaultMode', 'effort', 'extraArgs'
 const workDirProp = {
   type: 'string',
   description:
-    'Absolute path to the project working directory. Required for dispatch_task; optional for config tools (enables project-level overrides in <workDir>/.agents/cli-orchestrator.json).',
+    'Absolute path to the project working directory. Required for dispatch_task; optional for config tools (enables project-level overrides in <workDir>/.agents/pilot.json).',
 };
 const scopeProp = {
   type: 'string',
   enum: ['global', 'project'],
   description:
-    'Where to persist settings: "global" (default, PLUGIN_DATA/config.json) or "project" (requires workDir, stored in <workDir>/.agents/cli-orchestrator.json).',
+    'Where to persist settings: "global" (default, PLUGIN_DATA/config.json) or "project" (requires workDir, stored in <workDir>/.agents/pilot.json).',
 };
 const modeProp = {
   type: 'string',
@@ -88,7 +88,7 @@ export const TOOL_DEFINITIONS = [
         workDir: {
           type: 'string',
           description:
-            'Optional project directory whose .agents/cli-orchestrator.json is merged over the global config.',
+            'Optional project directory whose .agents/pilot.json is merged over the global config.',
         },
       },
       additionalProperties: false,
@@ -97,7 +97,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: 'set_config',
     description:
-      'Validate and persist orchestrator settings. Can set the default agent, default agent for recon, timeout, and per-agent defaults (defaultModel, defaultMode, effort, extraArgs, enabled). Scope "project" writes <workDir>/.agents/cli-orchestrator.json.',
+      'Validate and persist Pilot settings. Can set the default agent (and its defaultModel/defaultMode in the same call), default agent for recon, timeout, and per-agent defaults (defaultModel, defaultMode, effort, extraArgs, enabled). When "agent" is omitted, agent-level fields target the new defaultAgent if defaultAgent is passed, otherwise the currently configured or auto-detected agent. Scope "project" writes <workDir>/.agents/pilot.json.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -662,7 +662,7 @@ async function executeAdapterTask({
   return summary;
 }
 
-export function createToolExecutor({ dataDir, version = '0.1.0', name = 'cli-orchestrator' } = {}) {
+export function createToolExecutor({ dataDir, version = '0.1.0', name = 'pilot' } = {}) {
   const resolvedDataDir = resolveDataDir(dataDir);
   const ctx = { dataDir: resolvedDataDir, version, name };
 
@@ -713,12 +713,16 @@ export function createToolExecutor({ dataDir, version = '0.1.0', name = 'cli-orc
       reconModel: args.reconModel,
     };
     if (!params.agent && AGENT_SETTING_KEYS.some((k) => params[k] !== undefined)) {
-      const configs = readConfigs(ctx.dataDir, workDir);
-      const merged = mergeConfigs(configs.global, configs.project);
-      let targetId = merged.defaultAgent || '';
+      let targetId =
+        typeof params.defaultAgent === 'string' ? params.defaultAgent.trim() : '';
       if (!targetId) {
-        const registry = createAdapterRegistry(merged);
-        targetId = resolveActiveAgent(merged, registry).agentId;
+        const configs = readConfigs(ctx.dataDir, workDir);
+        const merged = mergeConfigs(configs.global, configs.project);
+        targetId = merged.defaultAgent || '';
+        if (!targetId) {
+          const registry = createAdapterRegistry(merged);
+          targetId = resolveActiveAgent(merged, registry).agentId;
+        }
       }
       if (targetId) params.agent = targetId;
     }
@@ -858,7 +862,7 @@ export function createToolExecutor({ dataDir, version = '0.1.0', name = 'cli-orc
       previousSession: null,
     });
     summary.agentSelection = selectionSource;
-    return { text: formatSummaryText(summary, 'ORCHESTRATOR_DISPATCH'), isError: !summary.ok };
+    return { text: formatSummaryText(summary, 'PILOT_DISPATCH'), isError: !summary.ok };
   }
 
   async function handleResumeTask(args) {
@@ -942,7 +946,7 @@ export function createToolExecutor({ dataDir, version = '0.1.0', name = 'cli-orc
       previousSession: previous,
     });
     summary.agentSelection = 'session';
-    return { text: formatSummaryText(summary, 'ORCHESTRATOR_RESUME'), isError: !summary.ok };
+    return { text: formatSummaryText(summary, 'PILOT_RESUME'), isError: !summary.ok };
   }
 
   const handlers = {

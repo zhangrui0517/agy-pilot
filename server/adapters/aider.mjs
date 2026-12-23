@@ -13,7 +13,7 @@ export const aiderAdapter = {
   supportsReadonly: true,
 
   buildCommand(ctx) {
-    const tmpDir = createTempDir('cli-orch-aider-');
+    const tmpDir = createTempDir('pilot-aider-');
     const promptFile = path.join(tmpDir, 'prompt.md');
     fs.writeFileSync(promptFile, ctx.prompt, 'utf8');
 

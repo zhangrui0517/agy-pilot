@@ -416,7 +416,7 @@ export function writeLog(dataDir, agentId, payload) {
   return filePath;
 }
 
-export function createTempDir(prefix = 'cli-orch-') {
+export function createTempDir(prefix = 'pilot-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 

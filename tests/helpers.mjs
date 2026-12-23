@@ -10,7 +10,7 @@ export const ROOT_DIR = path.resolve(__dirname, '..');
 export const SERVER_ENTRY = path.join(ROOT_DIR, 'server', 'index.mjs');
 export const MOCK_CLI = path.join(__dirname, 'helpers', 'mock-cli.mjs');
 
-export function makeTempDir(prefix = 'cli-orch-test-') {
+export function makeTempDir(prefix = 'pilot-test-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 

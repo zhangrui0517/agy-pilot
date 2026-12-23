@@ -27,7 +27,7 @@ test('resolveDataDir priority: explicit flag > PLUGIN_DATA > home fallback', () 
     assert.equal(resolveDataDir(undefined), path.resolve(envDir));
     delete process.env.PLUGIN_DATA;
     const fallback = resolveDataDir('');
-    assert.ok(fallback.endsWith(path.join('.gemini', 'config', 'cli-orchestrator-data')));
+    assert.ok(fallback.endsWith(path.join('.gemini', 'config', 'pilot-data')));
   } finally {
     if (prev === undefined) delete process.env.PLUGIN_DATA;
     else process.env.PLUGIN_DATA = prev;
@@ -170,6 +170,31 @@ test('setConfig persists global defaults and per-agent settings', () => {
   assert.equal(readConfigs(dataDir).global.defaultAgent, undefined);
 });
 
+test('setConfig applies agent fields to the newly set defaultAgent in a single call', () => {
+  const dataDir = makeTempDir();
+  setConfig(dataDir, { defaultAgent: 'claude', agent: 'claude', defaultModel: 'claude-model' });
+  setConfig(dataDir, {
+    defaultAgent: 'opencode',
+    defaultModel: 'anthropic/claude-sonnet-4-5',
+    defaultMode: 'full',
+  });
+  const globalCfg = readConfigs(dataDir).global;
+  assert.equal(globalCfg.defaultAgent, 'opencode');
+  assert.equal(globalCfg.agents.opencode.defaultModel, 'anthropic/claude-sonnet-4-5');
+  assert.equal(globalCfg.agents.opencode.defaultMode, 'full');
+  assert.equal(globalCfg.agents.claude.defaultModel, 'claude-model');
+
+  // Empty defaultModel clears the model of the newly set defaultAgent.
+  setConfig(dataDir, { defaultAgent: 'codex', defaultModel: '' });
+  const cleared = readConfigs(dataDir).global;
+  assert.equal(cleared.defaultAgent, 'codex');
+  assert.equal(cleared.agents.codex.defaultModel, '');
+
+  // Explicit agent still wins over defaultAgent.
+  setConfig(dataDir, { defaultAgent: 'opencode', agent: 'claude', defaultModel: 'claude-other' });
+  assert.equal(readConfigs(dataDir).global.agents.claude.defaultModel, 'claude-other');
+});
+
 test('setConfig validates inputs and rejects bad values', () => {
   const dataDir = makeTempDir();
   assert.throws(() => setConfig(dataDir, {}), /No configuration fields/);
@@ -194,7 +219,7 @@ test('setConfig validates inputs and rejects bad values', () => {
   assert.equal(fs.existsSync(path.join(dataDir, 'config.json')), false);
 });
 
-test('project scope writes <workDir>/.agents/cli-orchestrator.json and overrides global', () => {
+test('project scope writes <workDir>/.agents/pilot.json and overrides global', () => {
   const dataDir = makeTempDir();
   const workDir = makeTempDir();
   setConfig(dataDir, {

@@ -266,7 +266,7 @@ export function createCustomAdapter(rawDef) {
       let tmpDir = '';
       let promptFile = '';
       if (needsFile) {
-        tmpDir = createTempDir('cli-orch-custom-');
+        tmpDir = createTempDir('pilot-custom-');
         promptFile = path.join(tmpDir, 'prompt.md');
         fs.writeFileSync(promptFile, prompt, 'utf8');
       }

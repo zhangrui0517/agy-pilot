@@ -18,7 +18,7 @@ export function resolveDataDir(explicit) {
     typeof process.env.PLUGIN_DATA === 'string' && process.env.PLUGIN_DATA.trim()
       ? process.env.PLUGIN_DATA.trim()
       : '';
-  const fallback = path.join(os.homedir(), '.gemini', 'config', 'cli-orchestrator-data');
+  const fallback = path.join(os.homedir(), '.gemini', 'config', 'pilot-data');
   return path.resolve(flagValue || envValue || fallback);
 }
 
@@ -27,7 +27,7 @@ export function globalConfigPath(dataDir) {
 }
 
 export function projectConfigPath(workDir) {
-  return path.join(path.resolve(workDir), '.agents', 'cli-orchestrator.json');
+  return path.join(path.resolve(workDir), '.agents', 'pilot.json');
 }
 
 export function normalizeConfig(raw) {
@@ -262,6 +262,9 @@ export function setConfig(dataDir, params = {}) {
       throw new Error('"agent" must be a string.');
     }
     let agentId = typeof params.agent === 'string' ? params.agent.trim() : '';
+    if (!agentId && typeof params.defaultAgent === 'string') {
+      agentId = params.defaultAgent.trim();
+    }
     if (!agentId) {
       const merged = mergeConfigs(configs.global, configs.project);
       agentId = merged.defaultAgent || '';

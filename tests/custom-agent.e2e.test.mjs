@@ -7,8 +7,8 @@ import { sessionsFilePath, findSession } from '../server/session-store.mjs';
 import { makeTempDir, MOCK_CLI, extractSummary } from './helpers.mjs';
 
 function setup() {
-  const dataDir = makeTempDir('cli-orch-data-');
-  const workDir = makeTempDir('cli-orch-work-');
+  const dataDir = makeTempDir('pilot-data-');
+  const workDir = makeTempDir('pilot-work-');
   const exec = createToolExecutor({ dataDir, version: '0.1.0' });
   const call = async (name, args) => {
     const res = await exec.callTool(name, args);
@@ -289,7 +289,7 @@ test('project config overrides routing and model; removing a custom agent clears
   const projectCfg = JSON.parse((await call('get_config', { workDir })).text);
   assert.equal(projectCfg.projectConfigExists, true);
   assert.equal(projectCfg.effective.defaultAgent, 'beta');
-  assert.ok(projectCfg.projectConfigPath.endsWith(path.join('.agents', 'cli-orchestrator.json')));
+  assert.ok(projectCfg.projectConfigPath.endsWith(path.join('.agents', 'pilot.json')));
 
   const rm = await call('remove_custom_agent', { id: 'alpha' });
   assert.equal(rm.isError, false, rm.text);

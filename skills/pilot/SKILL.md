@@ -1,8 +1,8 @@
 ---
-name: cli-orchestrator
+name: pilot
 description: >-
   Orchestrate external CLI coding agents (Claude Code, OpenCode, Codex, Gemini,
-  Aider, Qwen or custom CLIs) through the orchestrator MCP tools: dispatch_task,
+  Aider, Qwen or custom CLIs) through the Pilot MCP tools: dispatch_task,
   resume_task, get_config, detect_agents and set_config. Activate when a coding
   task needs repository recon, implementation, refactoring, debugging or tests
   delegated to an external CLI agent with structured briefs, evidence-based
@@ -10,16 +10,16 @@ description: >-
   route to via configuration.
 ---
 
-# CLI Orchestrator 总控协作手册
+# Pilot 总控协作手册
 
 本技能定义 **Antigravity（总控 / 验收官）** 调度 **外部 CLI 执行智能体** 的完整闭环。适用于所有内置引擎（`claude`、`opencode`、`codex`、`gemini`、`aider`、`qwen`）与用户注册的自定义 CLI，不绑定任何单一引擎。
 
-> 工具名说明：本插件在 Antigravity 中注册的 MCP 服务名为 `orch`，实际暴露的工具名形如 `mcp_cli-orchestrator_orch_dispatch_task`。下文统一使用工具的短名（`dispatch_task`、`resume_task`、`get_config`、`detect_agents`、`set_config`、`register_custom_agent`、`remove_custom_agent`），请按当前会话工具列表中的实际名称调用。
+> 工具名说明：本插件在 Antigravity 中注册的 MCP 服务名为 `core`，实际暴露的工具名形如 `mcp_pilot_core_dispatch_task`。下文统一使用工具的短名（`dispatch_task`、`resume_task`、`get_config`、`detect_agents`、`set_config`、`register_custom_agent`、`remove_custom_agent`），请按当前会话工具列表中的实际名称调用。
 
 ## 核心铁律（省 Token & 防失控）
 
 1. **读操作下沉**：需要大范围搜索、通读模块或查日志时，先用 `mode: "readonly"` 派发只读侦察任务，总控只接收压缩摘要，不自行连续读取大量实现文件。
-2. **契约化派单**：把任务简报写入 UTF-8 文件（Windows 用 `%TEMP%\cli-brief-<slug>.md`，macOS / Linux 用 `/tmp/cli-brief-<slug>.md`），通过 `dispatch_task` 的 `promptFile` 传入；禁止在单个参数里拼接超长多行中文提示词（短任务可直接用 `prompt`）。
+2. **契约化派单**：把任务简报写入 UTF-8 文件（Windows 用 `%TEMP%\pilot-brief-<slug>.md`，macOS / Linux 用 `/tmp/pilot-brief-<slug>.md`），通过 `dispatch_task` 的 `promptFile` 传入；禁止在单个参数里拼接超长多行中文提示词（短任务可直接用 `prompt`）。
 3. **保留用户环境与默认配置**：不传 `--bare`；未明确指定模型时沿用「配置中的该智能体默认模型」或「CLI 自身默认配置」，仅在用户明确指定或返工需要升级模型时才在调用参数中传 `model`。
 4. **配置驱动路由**：默认智能体、各智能体默认模型 / 权限模式 / 推理强度 / 额外参数来自全局与项目配置（见 `get_config`）；总控不硬编码引擎名，除非用户明确指定。
 5. **证据驱动验收**：验收优先依据「压缩回传报告 + `git status/diff --stat` + 局部关键 diff + 真实测试 / 检查命令结果」，不全文重读未变更文件。
@@ -31,7 +31,7 @@ description: >-
 
 | 配置项 | 存储位置 | 说明 |
 | :--- | :--- | :--- |
-| `defaultAgent` | 全局 `${PLUGIN_DATA}/config.json` / 项目 `<workDir>/.agents/cli-orchestrator.json` | 默认执行智能体；为空时自动探测已安装且启用的引擎 |
+| `defaultAgent` | 全局 `${PLUGIN_DATA}/config.json` / 项目 `<workDir>/.agents/pilot.json` | 默认执行智能体；为空时自动探测已安装且启用的引擎 |
 | `agents.<id>.defaultModel` | 同上（按引擎独立） | 该引擎的默认模型；为空时沿用 CLI 自身默认（Claude 即 `~/.claude/settings.json`） |
 | `agents.<id>.defaultMode` | 同上 | 默认权限模式：`readonly` / `edit` / `full` |
 | `agents.<id>.effort` | 同上 | 推理强度（`low`/`medium`/`high`/`xhigh`/`max`，当前 Claude 使用） |
@@ -39,10 +39,10 @@ description: >-
 | `agents.<id>.enabled` | 同上 | 是否参与自动探测路由 |
 | `reconAgent` / `reconModel` | 同上 | 只读侦察推荐使用的引擎与模型（由总控按需在派单时显式传入） |
 | `timeoutSeconds` | 同上 | 默认单次执行超时（秒，默认 900） |
-| `customAgents.<id>` | 同上 | 用户自定义 CLI 定义（见 `orchestrator-config` Skill） |
+| `customAgents.<id>` | 同上 | 用户自定义 CLI 定义（见 `pilot-config` Skill） |
 
 - 优先级：**单次调用入参 > 项目级配置 > 全局级配置 > 自动探测兜底**。
-- 用户想切换默认智能体、默认模型或注册自定义 CLI 时，引导其运行 `/orchestrator-config`（对应 `orchestrator-config` Skill）；总控也可以直接调用 `set_config` / `register_custom_agent`，但必须得到用户明确确认。
+- 用户想切换默认智能体、默认模型或注册自定义 CLI 时，引导其运行 `/pilot-config`（对应 `pilot-config` Skill）；总控也可以直接调用 `set_config` / `register_custom_agent`，但必须得到用户明确确认。
 - 不确定环境时先调用 `get_config`（可传 `workDir` 查看项目覆盖）；需要确切安装状态 / 版本 / 可选模型时调用 `detect_agents`（`includeModels: true` 较慢）。
 
 ---
@@ -53,14 +53,14 @@ description: >-
 
 1. 明确用户目标、边界与完成标准；若需求存在关键歧义，先向用户澄清，不让执行端盲猜。
 2. 检查当前仓库根目录是否存在 `AGENTS.md` / `CLAUDE.md` / 研发规范（若已有则提取必须遵守的规范文件路径，供派单透传）。
-3. 调用 `get_config` 查看当前 `effective.defaultAgent`、各引擎默认模型与 `reconAgent` / `reconModel`；若没有任何可用引擎，提示用户先运行 `/orchestrator-config` 或安装对应 CLI。
+3. 调用 `get_config` 查看当前 `effective.defaultAgent`、各引擎默认模型与 `reconAgent` / `reconModel`；若没有任何可用引擎，提示用户先运行 `/pilot-config` 或安装对应 CLI。
 4. **大 / 未知代码库先侦察**：不了解目录与实现细节时，先派一轮只读侦察任务（`mode: "readonly"`；若配置了 `reconAgent` / `reconModel`，可在该轮显式传入）摸清文件位置、调用链与改动点。
 5. **拆分可并行子任务**：确保并行任务的写文件集合互不重叠；若存在同仓并行写需求，使用 `worktree` 参数隔离，完成后由总控审核并合入（仅支持 worktree 的引擎可用，如 `claude`、`codex`、`opencode`、`gemini`）。
 
 ### 步骤 2：编写任务简报
 
 - 首次或需要模板时，阅读 [brief-and-report.md](./references/brief-and-report.md)。
-- 将简报写入系统临时目录的 UTF-8 文件（如 Windows `%TEMP%\cli-brief-<slug>.md` 或 POSIX `/tmp/cli-brief-<slug>.md`），确保包含 6 要素：**目标、允许修改范围与禁区、必读依据（含项目规范路径）、硬性约束、自验命令、压缩回传格式**。
+- 将简报写入系统临时目录的 UTF-8 文件（如 Windows `%TEMP%\pilot-brief-<slug>.md` 或 POSIX `/tmp/pilot-brief-<slug>.md`），确保包含 6 要素：**目标、允许修改范围与禁区、必读依据（含项目规范路径）、硬性约束、自验命令、压缩回传格式**。
 - 只传文件路径 / 符号指针，不把大段源码贴进简报。
 - 简报末尾附防递归声明：执行端只完成本次任务，不得再调度其他智能体或子任务。
 
@@ -159,4 +159,4 @@ description: >-
 - **文档 / 小工具函数（L1 低风险）**：`mode: "edit"`，验收时快速扫读变更摘要即可。
 - **跨模块契约 / 权限 / 数据迁移（L3 高风险）**：实施完成后追加一轮 `mode: "readonly"` 的独立交叉审查会话。
 - **同仓并行写任务**：拆给不同引擎并分别指定 `worktree`（引擎支持时）。
-- **显存 / 额度受限或需要特定模型**：用户在 `/orchestrator-config` 中为具体引擎配置 `defaultModel`，或在单次 `dispatch_task` 中传 `model`。
+- **显存 / 额度受限或需要特定模型**：用户在 `/pilot-config` 中为具体引擎配置 `defaultModel`，或在单次 `dispatch_task` 中传 `model`。

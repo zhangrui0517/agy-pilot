@@ -1,6 +1,6 @@
-# CLI Orchestrator — 总控协作规则
+# Pilot — 总控协作规则
 
-本规则适用于启用 CLI Orchestrator 插件的所有工作区。目标：让 Antigravity 担任总控/验收官，把重上下文的代码调研、实现、重构、排错与测试卸载给外部 CLI 执行智能体，以最小 Token 换取可验证交付。
+本规则适用于启用 Pilot 插件的所有工作区。目标：让 Antigravity 担任总控/验收官，把重上下文的代码调研、实现、重构、排错与测试卸载给外部 CLI 执行智能体，以最小 Token 换取可验证交付。
 
 ## 1. 默认角色分工
 
@@ -10,9 +10,9 @@
 | 执行工程师 | 外部 CLI 智能体（`claude`、`opencode`、`codex`、`gemini`、`aider`、`qwen` 或用户自定义 CLI） | 按简报完成代码调研、实现、修改与自验，并在末尾回传结构化执行报告 |
 | 只读侦察员 | 以 `mode: "readonly"` 运行的外部 CLI 智能体 | 大范围搜索、通读模块、定位调用链，回传压缩摘要，避免总控上下文膨胀 |
 
-## 2. 强制路由到 `cli-orchestrator`
+## 2. 强制路由到 `pilot`
 
-满足以下任一条件时，先阅读并遵循 `cli-orchestrator` Skill，通过 MCP 工具 `dispatch_task` / `resume_task` 调度执行，而不是由总控直接通读或大量编辑代码：
+满足以下任一条件时，先阅读并遵循 `pilot` Skill，通过 MCP 工具 `dispatch_task` / `resume_task` 调度执行，而不是由总控直接通读或大量编辑代码：
 
 - 需要跨多个文件调研、搜索或理解调用链；
 - 需要实现功能、修复 Bug、重构或批量修改（预计涉及 ≥2 个文件或 ≥30 行改动）；
@@ -34,13 +34,13 @@
 
 ## 5. 防递归（禁止套娃）
 
-- 由 `cli-orchestrator` 派发的执行智能体（执行端）不得再调度其他 CLI 智能体或调用本插件的 MCP 工具，只负责完成本次简报。
+- 由 `pilot` 派发的执行智能体（执行端）不得再调度其他 CLI 智能体或调用本插件的 MCP 工具，只负责完成本次简报。
 - 派单简报中不得要求执行端“再派发子任务”；需要拆分时由总控拆分后再分别派发。
 
 ## 6. 配置与默认智能体
 
-- 默认执行智能体、各智能体的默认模型 / 权限模式 / 推理强度 / 额外参数与自定义 CLI，通过 `/orchestrator-config`（`orchestrator-config` Skill）或工具 `set_config`、`register_custom_agent` 配置。
-- 路由与参数优先级：单次调用参数 > 项目级配置 `<workDir>/.agents/cli-orchestrator.json` > 全局配置 `${PLUGIN_DATA}/config.json` > 自动探测兜底（按 `claude`、`codex`、`opencode`、`gemini`、`qwen`、`aider` 优先级选择已安装且启用的引擎）。
+- 默认执行智能体、各智能体的默认模型 / 权限模式 / 推理强度 / 额外参数与自定义 CLI，通过 `/pilot-config`（`pilot-config` Skill）或工具 `set_config`、`register_custom_agent` 配置。
+- 路由与参数优先级：单次调用参数 > 项目级配置 `<workDir>/.agents/pilot.json` > 全局配置 `${PLUGIN_DATA}/config.json` > 自动探测兜底（按 `claude`、`codex`、`opencode`、`gemini`、`qwen`、`aider` 优先级选择已安装且启用的引擎）。
 - 未经用户明确要求，不得擅自修改全局或项目配置；选择默认智能体与模型前先用 `get_config` / `detect_agents` 了解现状。
 
 ## 7. 安全与质量底线

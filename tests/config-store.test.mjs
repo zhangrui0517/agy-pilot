@@ -46,7 +46,8 @@ test('normalizeConfig fills defaults and drops deprecated/unknown fields', () =>
     agents: {},
     customAgents: {},
   });
-  assert.equal(DEFAULT_TIMEOUT_SECONDS, 600);
+  assert.equal(DEFAULT_TIMEOUT_SECONDS, 0);
+  assert.equal(normalizeConfig({}).timeoutSeconds, 0);
 
   const dataDir = makeTempDir();
   assert.equal(globalConfigPath(dataDir), path.join(path.resolve(dataDir), 'config.json'));
@@ -254,12 +255,32 @@ test('setConfig validates inputs and rejects bad values', () => {
     () => setConfig(dataDir, { defaultAgent: 'claude', agent: 'claude', effort: 'ultra' }),
     /Invalid effort/
   );
-  assert.throws(() => setConfig(dataDir, { timeoutSeconds: 0 }), /timeoutSeconds/);
   assert.throws(() => setConfig(dataDir, { timeoutSeconds: -5 }), /timeoutSeconds/);
-  assert.throws(() => setConfig(dataDir, { timeoutSeconds: 90000 }), /timeoutSeconds/);
+  assert.throws(() => setConfig(dataDir, { timeoutSeconds: Number.NaN }), /timeoutSeconds/);
+  assert.throws(() => setConfig(dataDir, { timeoutSeconds: Infinity }), /timeoutSeconds/);
+  assert.throws(() => setConfig(dataDir, { timeoutSeconds: '30' }), /timeoutSeconds/);
   assert.throws(() => setConfig(dataDir, { agent: 'claude', extraArgs: 'not-array' }), /extraArgs/);
   assert.throws(() => setConfig(dataDir, { enabled: false }), /No configuration fields/);
   assert.equal(fs.existsSync(path.join(dataDir, 'config.json')), false);
+
+  // 0 / null mean unlimited; large positive values are allowed (no artificial cap).
+  assert.equal(setConfig(dataDir, { timeoutSeconds: 0 }).config.timeoutSeconds, 0);
+  assert.equal(setConfig(dataDir, { timeoutSeconds: null }).config.timeoutSeconds, 0);
+  assert.equal(setConfig(dataDir, { timeoutSeconds: 90000 }).config.timeoutSeconds, 90000);
+  assert.equal(setConfig(dataDir, { timeoutSeconds: 30 }).config.timeoutSeconds, 30);
+  assert.equal(setConfig(dataDir, { timeoutSeconds: 0 }).config.timeoutSeconds, 0);
+  assert.equal(readConfig(dataDir).config.timeoutSeconds, 0);
+});
+
+test('normalizeConfig keeps default unlimited timeout and handles explicit 0/null/positive values', () => {
+  assert.equal(normalizeConfig({}).timeoutSeconds, 0);
+  assert.equal(normalizeConfig({ timeoutSeconds: 0 }).timeoutSeconds, 0);
+  assert.equal(normalizeConfig({ timeoutSeconds: null }).timeoutSeconds, 0);
+  assert.equal(normalizeConfig({ timeoutSeconds: 30 }).timeoutSeconds, 30);
+  assert.equal(normalizeConfig({ timeoutSeconds: 90000 }).timeoutSeconds, 90000);
+  assert.equal(normalizeConfig({ timeoutSeconds: -1 }).timeoutSeconds, 0);
+  assert.equal(normalizeConfig({ timeoutSeconds: '30' }).timeoutSeconds, 0);
+  assert.equal(normalizeConfig({ timeoutSeconds: Infinity }).timeoutSeconds, 0);
 });
 
 test('registerCustomAgent validates, defaults name to id, derives resume capability and supports updates', () => {

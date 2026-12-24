@@ -63,7 +63,7 @@ description: >-
   ```
 - **删除自定义 CLI**：调用 `remove_custom_agent { id }`；若删除的是默认引擎，说明默认会被清空并回到零配置自动探测。
 - **查看可选模型**：调用 `get_config { includeModels: true }`（较慢），列出 `agents` 中目标引擎的 `models`。
-- **权限模式 / 推理强度 / 额外参数 / 超时**：单次 `set_config`，例如 `{ "agent": "claude", "defaultMode": "readonly", "effort": "high" }`；全局超时用 `{ "timeoutSeconds": 600 }`。只读侦察无需单独配置引擎：派单时用 `mode: "readonly"`，默认沿用默认引擎，或在单次调用中指定 `agent` / `model`。
+- **权限模式 / 推理强度 / 额外参数 / 超时**：单次 `set_config`，例如 `{ "agent": "claude", "defaultMode": "readonly", "effort": "high" }`；任务执行默认不设总超时（`timeoutSeconds: 0`），如需限制可设正数（例如 `{ "timeoutSeconds": 600 }`），设回 `{ "timeoutSeconds": 0 }` 或不限（`null`）恢复不限时。只读侦察无需单独配置引擎：派单时用 `mode: "readonly"`，默认沿用默认引擎，或在单次调用中指定 `agent` / `model`。
 
 ## 落盘复核与回显
 

@@ -31,7 +31,10 @@ agy plugin install https://github.com/zhangrui0517/agy-pilot
 ## 日常使用
 
 - 正常提出需求即可：任何涉及读取 / 检索 / 修改文件、实现、排错、测试 / 构建、文档修改或 Git 写操作的任务（无论多小，哪怕 1 行、1 个文件），都会先激活 `agy-pilot` Skill 并自动派给默认 CLI 智能体执行，再由 Antigravity 验收、必要时返工。
-- 长任务支持（规避 3 分钟 MCP 调用超时）：`dispatch_task` / `resume_task` 单次等待窗口默认 120 秒（上限 150 秒），超时未结束会返回 `status: "running"` 与 `taskId`，由总控通过 `wait_task` 自动阻塞续等直到完成，必要时可用 `cancel_task` 终止，同时支持 MCP `notifications/progress` 进度心跳与 `notifications/cancelled` 取消信号。
+- **内存感知的并行多智能体派发**：`get_config` 返回值附带本机资源快照 `system`（空闲 / 总内存、CPU 核数、当前活跃任务数、`recommendedMaxParallel` 与 `availableParallelSlots`）。只要设备空闲内存允许且任务可拆分并行，总控会主动并行派发多个智能体（同引擎多会话，或按专长混合使用本机已安装的多个引擎），写文件集合不重叠或按引擎使用独立 `worktree` 隔离，并通过 `dispatch_task(waitSeconds: 0)` + `wait_task` 异步回收结果；内存不足时自动退回单智能体串行，避免卡顿或 OOM。
+- 长任务支持（规避 3 分钟 MCP 调用超时）：任务执行默认不设总超时限制（`timeoutSeconds: 0`），长任务可持续运行直到完成；`dispatch_task` / `resume_task` 单次等待窗口默认 120 秒（上限 150 秒），超时未结束会返回 `status: "running"` 与 `taskId`，由总控通过 `wait_task` 持续阻塞续等直到完成，必要时可用 `cancel_task` 终止。如需限制执行时长，仍可在配置或单次调用中显式设置正数 `timeoutSeconds`（设回 `0` 恢复不限）；同时支持 MCP `notifications/progress` 进度心跳与 `notifications/cancelled` 取消信号。
+- **委派记录可视化（`hooks.json` 内联卡片）**：插件根目录的 `hooks.json` 注册 `SessionStart` / `PreInvocation` / `PostInvocation` 生命周期 Hook，由 `hooks/delegation-card.mjs` 在 `PostInvocation` 阶段以 `metadata.user_markdown` 自动内联渲染本次委派记录卡片（状态、引擎/模型/模式/续跑、任务简述、`taskId`、`sessionId`、耗时/轮次/费用、错误摘要与可点击的 `file:///` 日志链接），零模型 Token 消耗；总控仅需在派单前输出 1 行简短播报。
+- **历史记录查询**：只读 MCP 工具 `list_tasks`（合并运行中与历史任务，支持 `limit` / `status` / `agent` / `workDir` 过滤）与 `list_sessions`（查询会话历史，支持 `limit` / `agent` / `workDir` 过滤），返回精简 Markdown 列表与 `--- STRUCTURED JSON ---`（`{ count, tasks }` / `{ count, sessions }`），不输出大段结果正文。
 - 临时指定引擎或模型：「这次用 opencode 帮我排查登录问题」「用 claude 跑一下这个重构」。
 - 只有零文件读取、零命令执行的纯概念 / 对话问答由 Antigravity 直接回答；总控只负责派单、配置 / 会话查询与轻量只读验收，不自行改代码。
 - 委派失败（引擎未安装、权限阻塞、超时、2 轮返工熔断等）会立即通知你并给出可选方案，不会静默降级为 Antigravity 自行执行；若配置的默认引擎不可用，会直接返回结构化错误并列出本机已安装的引擎供你决策，不会静默切换到其它引擎。

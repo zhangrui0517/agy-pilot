@@ -1,7 +1,7 @@
 import { StringDecoder } from 'node:string_decoder';
 
 export const SERVER_INSTRUCTIONS =
-  'AGY Pilot MCP server: route coding tasks to external CLI agents (Claude Code, Codex, OpenCode, Gemini, Qwen, Aider or custom CLIs) via dispatch_task / resume_task / wait_task / cancel_task, and manage configuration via get_config / set_config / register_custom_agent / remove_custom_agent. When a long task returns status="running" with a taskId, call wait_task({ taskId }) to continue waiting safely under the 3-minute MCP call timeout. Use the agy-pilot skill for the full orchestration workflow.';
+  'AGY Pilot MCP server: route coding tasks to external CLI agents (Claude Code, Codex, OpenCode, Gemini, Qwen, Aider or custom CLIs) via dispatch_task / resume_task / wait_task / cancel_task, query delegation history read-only via list_tasks / list_sessions, and manage configuration via get_config / set_config / register_custom_agent / remove_custom_agent. When a long task returns status="running" with a taskId, call wait_task({ taskId }) to continue waiting safely under the 3-minute MCP call timeout. Use the agy-pilot skill for the full orchestration workflow.';
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);

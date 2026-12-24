@@ -13,12 +13,84 @@ import { recordSession } from './session-store.mjs';
 
 export const MAX_TASKS = 100;
 export const DEFAULT_PROGRESS_INTERVAL_MS = 15000;
+export const BRIEF_TITLE_MAX_CHARS = 80;
+export const TASK_STATUSES = ['running', 'completed', 'failed', 'cancelled', 'interrupted'];
 
 export function tasksFilePath(dataDir) {
   return path.join(path.resolve(dataDir), 'tasks.json');
 }
 
-function loadPersistedTasks(dataDir) {
+function collapseWhitespace(text) {
+  return String(text || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanBriefLine(line) {
+  let t = String(line || '').trim();
+  t = t.replace(/^#{1,6}\s*/, '');
+  t = t.replace(/^(?:[-*+]|\d+[.)])\s+/, '');
+  t = t.replace(/^>\s*/, '');
+  return collapseWhitespace(t);
+}
+
+/**
+ * Extract a short (<= 80 chars) human-readable title from a task prompt or
+ * prompt file path. Prefers explicit "# 调研任务：" / "# 执行任务：" heading
+ * lines, otherwise falls back to the first non-empty line, then the prompt
+ * file name.
+ */
+export function extractBriefTitle(prompt, promptFile = '') {
+  const text = typeof prompt === 'string' ? prompt : '';
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  let title = '';
+  const taskHeadingRe = /^#{0,6}\s*(?:调研任务|执行任务)\s*[:：]\s*(.+)$/;
+  for (const line of lines) {
+    const match = line.match(taskHeadingRe);
+    if (match && match[1].trim()) {
+      title = cleanBriefLine(match[1]);
+      if (title) break;
+    }
+  }
+  if (!title && lines.length > 0) {
+    title = cleanBriefLine(lines[0]);
+  }
+  if (!title && typeof promptFile === 'string' && promptFile.trim()) {
+    title = path.basename(promptFile.trim());
+  }
+  if (title.length > BRIEF_TITLE_MAX_CHARS) {
+    title = `${title.slice(0, BRIEF_TITLE_MAX_CHARS - 1).trimEnd()}…`;
+  }
+  return title;
+}
+
+/**
+ * Normalize a filesystem path for category/filter comparison: forward slashes,
+ * no duplicate or trailing separators, and lowercased for Windows-style paths
+ * or when running on Windows.
+ */
+export function normalizePathForCompare(value) {
+  if (typeof value !== 'string') return '';
+  let s = value.trim();
+  if (!s) return '';
+  const windowsLike = /^[A-Za-z]:[\\/]/.test(s) || s.includes('\\');
+  if (!windowsLike) {
+    try {
+      if (!path.isAbsolute(s)) s = path.resolve(s);
+    } catch {
+      // keep original text if resolution fails
+    }
+  }
+  s = s.replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (s.length > 1) s = s.replace(/\/+$/, '');
+  if (process.platform === 'win32' || windowsLike) s = s.toLowerCase();
+  return s;
+}
+
+export function loadPersistedTasks(dataDir) {
   const filePath = tasksFilePath(dataDir);
   const res = readJsonFile(filePath);
   if (!res.exists || res.error) return [];
@@ -79,8 +151,10 @@ function reformatSummary(entry, maxResultChars) {
 
 function buildRunningSnapshot(liveTask) {
   const stats = liveTask.handle.getStats();
-  const timeoutMs = liveTask.timeoutSeconds * 1000;
-  const remainingTimeoutMs = Math.max(0, timeoutMs - stats.elapsedMs);
+  const limited = Number.isFinite(liveTask.timeoutSeconds) && liveTask.timeoutSeconds > 0;
+  const remainingTimeoutMs = limited
+    ? Math.max(0, liveTask.timeoutSeconds * 1000 - stats.elapsedMs)
+    : null;
   return {
     status: 'running',
     running: true,
@@ -95,6 +169,7 @@ function buildRunningSnapshot(liveTask) {
     mode: liveTask.mode,
     workDir: liveTask.workDir,
     resumed: liveTask.isResume,
+    briefTitle: liveTask.briefTitle || '',
     requestedSessionId: liveTask.requestedSessionId || '',
     pid: stats.pid,
     startedAt: liveTask.startedAt,
@@ -132,9 +207,81 @@ function buildInterruptedSummary(record) {
       'Task was started by a previous AGY Pilot server process that is no longer running. Inspect workspace state or dispatch a new task.',
     durationMs: 0,
     logFile: '',
+    costUsd: null,
+    usage: null,
     result: '',
     resultChars: 0,
     resultTruncated: false,
+  };
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function compactTaskRecord(record) {
+  const summary = isPlainObject(record.summary) ? record.summary : null;
+  const status = typeof record.status === 'string' ? record.status : '';
+  const createdAt = record.createdAt || record.startedAt || '';
+  const startedAt = record.startedAt || createdAt;
+  const updatedAt = record.updatedAt || record.finishedAt || startedAt;
+  const out = {
+    taskId: record.taskId,
+    status,
+    agent: record.agent || (summary && summary.agent) || '',
+    agentName: record.agentName || (summary && summary.agentName) || record.agent || '',
+    model: record.model || (summary && summary.model) || '',
+    mode: record.mode || (summary && summary.mode) || '',
+    workDir: record.workDir || (summary && summary.workDir) || '',
+    resumed: Boolean(record.resumed ?? (summary ? summary.resumed : false)),
+    briefTitle: typeof record.briefTitle === 'string' ? record.briefTitle : '',
+    createdAt,
+    updatedAt,
+    startedAt,
+    finishedAt: record.finishedAt || (summary ? updatedAt : ''),
+    sessionId: (summary && summary.sessionId) || record.requestedSessionId || record.sessionId || '',
+    logFile: (summary && summary.logFile) || record.logFile || '',
+  };
+  if (summary) {
+    if (Number.isFinite(summary.durationMs)) out.durationMs = summary.durationMs;
+    if (Number.isFinite(summary.turns)) out.turns = summary.turns;
+    if (Number.isFinite(summary.exitCode)) out.exitCode = summary.exitCode;
+    if (typeof summary.timedOut === 'boolean') out.timedOut = summary.timedOut;
+    if (typeof summary.isError === 'boolean') out.isError = summary.isError;
+    if (typeof summary.ok === 'boolean') out.ok = summary.ok;
+    if (summary.error) out.error = String(summary.error);
+    if (summary.costUsd !== undefined) out.costUsd = summary.costUsd;
+    if (summary.usage !== undefined) out.usage = summary.usage;
+    if (typeof summary.resultTruncated === 'boolean') out.resultTruncated = summary.resultTruncated;
+    if (Number.isFinite(summary.resultChars)) out.resultChars = summary.resultChars;
+  } else if (status === 'running') {
+    if (Number.isFinite(record.elapsedMs)) out.elapsedMs = record.elapsedMs;
+    if (typeof record.pid === 'number') out.pid = record.pid;
+    if (Number.isFinite(record.timeoutSeconds)) out.timeoutSeconds = record.timeoutSeconds;
+  }
+  return out;
+}
+
+function liveTaskToListRecord(liveTask) {
+  const stats = liveTask.handle.getStats();
+  return {
+    taskId: liveTask.taskId,
+    status: 'running',
+    agent: liveTask.adapter.id,
+    agentName: liveTask.adapter.name,
+    model: liveTask.model || '',
+    mode: liveTask.mode,
+    workDir: liveTask.workDir,
+    resumed: Boolean(liveTask.isResume),
+    briefTitle: liveTask.briefTitle || '',
+    createdAt: liveTask.createdAt || liveTask.startedAt,
+    updatedAt: liveTask.startedAt,
+    startedAt: liveTask.startedAt,
+    requestedSessionId: liveTask.requestedSessionId || '',
+    elapsedMs: stats.elapsedMs,
+    pid: stats.pid,
+    timeoutSeconds: liveTask.timeoutSeconds,
+    summary: null,
   };
 }
 
@@ -158,6 +305,7 @@ export function createTaskManager({
     adapter,
     workDir,
     prompt,
+    promptFile,
     mode,
     model,
     effort,
@@ -186,8 +334,13 @@ export function createTaskManager({
     };
 
     const built = await adapter.buildCommand(ctx);
+    const effectiveTimeoutSeconds =
+      typeof timeoutSeconds === 'number' && Number.isFinite(timeoutSeconds) && timeoutSeconds > 0
+        ? timeoutSeconds
+        : 0;
     const taskId = `task-${formatTimestamp()}-${crypto.randomBytes(4).toString('hex')}`;
     const startedAt = new Date().toISOString();
+    const briefTitle = extractBriefTitle(prompt, promptFile);
     const label = isResume ? 'AGY_PILOT_RESUME' : 'AGY_PILOT_DISPATCH';
 
     let handle;
@@ -198,7 +351,7 @@ export function createTaskManager({
         cwd: built.cwd || workDir,
         env: built.env || {},
         stdin: typeof built.stdin === 'string' ? built.stdin : undefined,
-        timeoutSeconds,
+        timeoutSeconds: effectiveTimeoutSeconds,
       });
     } catch (err) {
       if (built && typeof built.cleanup === 'function') {
@@ -218,11 +371,13 @@ export function createTaskManager({
       workDir,
       mode,
       model: model || '',
+      briefTitle,
+      createdAt: startedAt,
       isResume: Boolean(isResume),
       requestedSessionId: sessionId || '',
       previousSession: previousSession || null,
       agentSelection: agentSelection || '',
-      timeoutSeconds,
+      timeoutSeconds: effectiveTimeoutSeconds,
       maxResultChars,
       startedAt,
       handle,
@@ -244,8 +399,10 @@ export function createTaskManager({
       mode,
       workDir,
       resumed: liveTask.isResume,
+      briefTitle: liveTask.briefTitle,
+      createdAt: liveTask.createdAt,
       requestedSessionId: liveTask.requestedSessionId,
-      timeoutSeconds,
+      timeoutSeconds: effectiveTimeoutSeconds,
       label,
       startedAt,
       updatedAt: startedAt,
@@ -282,7 +439,7 @@ export function createTaskManager({
           parsed.error = 'Task was cancelled by caller.';
         } else if (run.timedOut) {
           parsed.isError = true;
-          parsed.error = `Execution timed out after ${timeoutSeconds}s and the process tree was terminated.`;
+          parsed.error = `Execution timed out after ${effectiveTimeoutSeconds}s and the process tree was terminated.`;
         } else if (run.spawnError) {
           parsed.isError = true;
           parsed.error = `Failed to start "${built.command}": ${run.spawnError.message}`;
@@ -308,7 +465,7 @@ export function createTaskManager({
       if (isError && !error) {
         if (isCancelled) error = 'Task was cancelled by caller.';
         else if (run.spawnError) error = `Failed to start "${built.command}": ${run.spawnError.message}`;
-        else if (run.timedOut) error = `Execution timed out after ${timeoutSeconds}s.`;
+        else if (run.timedOut) error = `Execution timed out after ${effectiveTimeoutSeconds}s.`;
         else error = (run.stderr || '').trim().slice(0, 500) || `Agent exited with code ${run.exitCode}`;
       }
 
@@ -378,13 +535,13 @@ export function createTaskManager({
         error,
         durationMs: run.durationMs,
         logFile,
+        costUsd: parsed.costUsd !== undefined ? parsed.costUsd : null,
+        usage: parsed.usage !== undefined ? parsed.usage : null,
         result: resultText,
         resultChars: fullText.length,
         resultTruncated: truncated,
       };
       if (liveTask.agentSelection) summary.agentSelection = liveTask.agentSelection;
-      if (parsed.usage !== undefined) summary.usage = parsed.usage;
-      if (parsed.costUsd !== undefined) summary.costUsd = parsed.costUsd;
       if (parsed.subtype) summary.subtype = parsed.subtype;
 
       try {
@@ -408,6 +565,9 @@ export function createTaskManager({
       liveTask.finished = entry;
       liveTasks.delete(taskId);
       rememberCompleted(taskId, entry);
+      // Persist only lightweight metadata: keep the full result in memory/logs
+      // and never store long prompt/result bodies in tasks.json.
+      const persistedSummary = { ...summary, result: '' };
       upsertPersistedTask(resolvedDataDir, {
         taskId,
         status,
@@ -420,13 +580,15 @@ export function createTaskManager({
         mode,
         workDir,
         resumed: liveTask.isResume,
+        briefTitle: liveTask.briefTitle,
+        createdAt: liveTask.createdAt,
         requestedSessionId: liveTask.requestedSessionId,
-        timeoutSeconds,
+        timeoutSeconds: effectiveTimeoutSeconds,
         label,
         startedAt,
         updatedAt: finishedAt,
         finishedAt,
-        summary,
+        summary: persistedSummary,
       });
       return entry;
     })();
@@ -477,14 +639,16 @@ export function createTaskManager({
         progressTimer = setInterval(() => {
           if (liveTask.settled || signal?.aborted) return;
           const stats = liveTask.handle.getStats();
+          const elapsedSeconds = Math.max(1, Math.round(stats.elapsedMs / 1000));
+          const event = {
+            progress: elapsedSeconds,
+            message: `Running ${liveTask.adapter.id} (${liveTask.taskId}): ${Math.round(
+              stats.elapsedMs / 1000
+            )}s elapsed, stdout=${stats.stdoutBytes}B, stderr=${stats.stderrBytes}B`,
+          };
+          if (liveTask.timeoutSeconds > 0) event.total = liveTask.timeoutSeconds;
           try {
-            onProgress({
-              progress: Math.max(1, Math.round(stats.elapsedMs / 1000)),
-              total: liveTask.timeoutSeconds,
-              message: `Running ${liveTask.adapter.id} (${liveTask.taskId}): ${Math.round(
-                stats.elapsedMs / 1000
-              )}s elapsed, stdout=${stats.stdoutBytes}B, stderr=${stats.stderrBytes}B`,
-            });
+            onProgress(event);
           } catch {
             // ignore progress notification errors
           }
@@ -679,6 +843,43 @@ export function createTaskManager({
     };
   }
 
+  function listTasks({ limit = 20, status, agent, workDir } = {}) {
+    const parsedLimit = Number(limit);
+    const effectiveLimit =
+      Number.isFinite(parsedLimit) && parsedLimit >= 1 ? Math.min(MAX_TASKS, Math.floor(parsedLimit)) : 20;
+    const statusFilter =
+      typeof status === 'string' && status.trim() ? status.trim().toLowerCase() : '';
+    const agentFilter = typeof agent === 'string' && agent.trim() ? agent.trim() : '';
+    const workDirFilter =
+      typeof workDir === 'string' && workDir.trim() ? normalizePathForCompare(workDir) : '';
+
+    const merged = new Map();
+    for (const record of loadPersistedTasks(resolvedDataDir)) {
+      if (!record || typeof record.taskId !== 'string' || !record.taskId) continue;
+      merged.set(record.taskId, compactTaskRecord(record));
+    }
+    // Live in-memory tasks win over their persisted "running" snapshot.
+    for (const liveTask of liveTasks.values()) {
+      merged.set(liveTask.taskId, compactTaskRecord(liveTaskToListRecord(liveTask)));
+    }
+
+    let tasks = [...merged.values()];
+    if (statusFilter) tasks = tasks.filter((t) => t.status === statusFilter);
+    if (agentFilter) tasks = tasks.filter((t) => t.agent === agentFilter);
+    if (workDirFilter) {
+      tasks = tasks.filter((t) => normalizePathForCompare(t.workDir) === workDirFilter);
+    }
+    tasks.sort((a, b) => {
+      const ta = Date.parse(a.updatedAt || a.startedAt || a.createdAt || '');
+      const tb = Date.parse(b.updatedAt || b.startedAt || b.createdAt || '');
+      const va = Number.isFinite(ta) ? ta : 0;
+      const vb = Number.isFinite(tb) ? tb : 0;
+      if (vb !== va) return vb - va;
+      return String(b.taskId).localeCompare(String(a.taskId));
+    });
+    return tasks.slice(0, effectiveLimit);
+  }
+
   function shutdown() {
     for (const liveTask of liveTasks.values()) {
       try {
@@ -693,6 +894,7 @@ export function createTaskManager({
     startTask,
     waitForTask,
     cancelTask,
+    listTasks,
     shutdown,
     activeCount: () => liveTasks.size,
   };

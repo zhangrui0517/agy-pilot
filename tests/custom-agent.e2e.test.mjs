@@ -289,7 +289,7 @@ test('global config overrides routing and model; removing a custom agent clears 
   assert.ok(sA.result.startsWith('A:p'), sA.result);
 
   const cfg = JSON.parse((await call('get_config', {})).text);
-  assert.deepEqual(Object.keys(cfg).sort(), ['agents', 'config', 'configPath', 'effective']);
+  assert.deepEqual(Object.keys(cfg).sort(), ['agents', 'config', 'configPath', 'effective', 'system']);
   assert.equal(cfg.configPath, path.join(path.resolve(dataDir), 'config.json'));
   assert.equal(cfg.config.defaultAgent, 'beta');
   assert.equal(cfg.effective.defaultAgent, 'beta');

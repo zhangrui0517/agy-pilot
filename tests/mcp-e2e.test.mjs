@@ -17,6 +17,26 @@ function assertEffectiveShape(effective) {
   assert.deepEqual(Object.keys(effective).sort(), EFFECTIVE_KEYS);
 }
 
+function assertSystemShape(system) {
+  assert.equal(typeof system, 'object');
+  assert.ok(system !== null);
+  assert.ok(Number.isInteger(system.totalMemoryMB) && system.totalMemoryMB > 0);
+  assert.ok(Number.isInteger(system.freeMemoryMB) && system.freeMemoryMB >= 0);
+  assert.equal(typeof system.freeMemoryRatio, 'number');
+  assert.ok(system.freeMemoryRatio >= 0 && system.freeMemoryRatio <= 1);
+  assert.ok(Number.isInteger(system.cpuCount) && system.cpuCount >= 1);
+  assert.ok(Number.isInteger(system.activeTasks) && system.activeTasks >= 0);
+  assert.ok(
+    Number.isInteger(system.recommendedMaxParallel) &&
+      system.recommendedMaxParallel >= 1 &&
+      system.recommendedMaxParallel <= 4
+  );
+  assert.ok(
+    Number.isInteger(system.availableParallelSlots) && system.availableParallelSlots >= 0
+  );
+  assert.ok(system.availableParallelSlots <= system.recommendedMaxParallel);
+}
+
 async function initialize(server, protocolVersion = '2025-06-18') {
   const res = await server.request('initialize', {
     protocolVersion,
@@ -54,6 +74,8 @@ test('MCP stdio: initialize echo, ping, tools/list, protocol errors and stdout p
     'cancel_task',
     'dispatch_task',
     'get_config',
+    'list_sessions',
+    'list_tasks',
     'register_custom_agent',
     'remove_custom_agent',
     'resume_task',
@@ -74,6 +96,28 @@ test('MCP stdio: initialize echo, ping, tools/list, protocol errors and stdout p
     ['agent', 'defaultAgent', 'defaultMode', 'defaultModel', 'effort', 'extraArgs', 'timeoutSeconds']
   );
   assert.deepEqual(Object.keys(byName.remove_custom_agent.inputSchema.properties), ['id']);
+  assert.deepEqual(Object.keys(byName.list_tasks.inputSchema.properties).sort(), [
+    'agent',
+    'limit',
+    'status',
+    'workDir',
+  ]);
+  assert.deepEqual(byName.list_tasks.inputSchema.properties.status.enum, [
+    'running',
+    'completed',
+    'failed',
+    'cancelled',
+    'interrupted',
+  ]);
+  assert.deepEqual(Object.keys(byName.list_sessions.inputSchema.properties).sort(), [
+    'agent',
+    'limit',
+    'workDir',
+  ]);
+  assert.equal('required' in byName.list_tasks.inputSchema, false);
+  assert.equal('required' in byName.list_sessions.inputSchema, false);
+  assert.match(init.result.instructions, /list_tasks/);
+  assert.match(init.result.instructions, /list_sessions/);
   assert.deepEqual([...byName.register_custom_agent.inputSchema.required].sort(), ['command', 'id']);
   assert.equal('scope' in byName.register_custom_agent.inputSchema.properties, false);
   assert.equal('workDir' in byName.register_custom_agent.inputSchema.properties, false);
@@ -133,17 +177,18 @@ test('MCP stdio: config tools persist global settings, validate input and report
   assert.equal(cfg0.configPath, path.join(path.resolve(dataDir), 'config.json'));
   assert.deepEqual(cfg0.config, {
     defaultAgent: '',
-    timeoutSeconds: 600,
+    timeoutSeconds: 0,
     agents: {},
     customAgents: {},
   });
   assertEffectiveShape(cfg0.effective);
   assert.equal(cfg0.effective.defaultAgent, '');
-  assert.equal(cfg0.effective.timeoutSeconds, 600);
+  assert.equal(cfg0.effective.timeoutSeconds, 0);
   assert.equal(cfg0.effective.configuredDefaultUnavailable, '');
   assert.ok(Array.isArray(cfg0.effective.installedAgents));
   assert.ok(Array.isArray(cfg0.agents));
   assert.equal(cfg0.agents.length, 6);
+  assertSystemShape(cfg0.system);
   for (const agent of cfg0.agents) {
     assert.equal(typeof agent.installed, 'boolean');
     assert.equal(typeof agent.path, 'string');
@@ -195,6 +240,23 @@ test('MCP stdio: config tools persist global settings, validate input and report
   const badAgent = await server.callTool('set_config', { defaultAgent: 'ghost' });
   assert.equal(badAgent.isError, true);
   assert.match(badAgent.text, /Unknown agent/);
+
+  // timeoutSeconds: 0 / null / > 86400 are accepted; negative / non-number are rejected.
+  for (const [value, expected] of [
+    [0, 0],
+    [null, 0],
+    [90000, 90000],
+  ]) {
+    const tRes = await server.callTool('set_config', { timeoutSeconds: value });
+    assert.equal(tRes.isError, false, tRes.text);
+    assert.equal(JSON.parse(tRes.text).config.effective.timeoutSeconds, expected);
+  }
+  const negTimeout = await server.callTool('set_config', { timeoutSeconds: -5 });
+  assert.equal(negTimeout.isError, true, negTimeout.text);
+  assert.match(negTimeout.text, /timeoutSeconds/);
+  const badTimeout = await server.callTool('set_config', { timeoutSeconds: 'nope' });
+  assert.equal(badTimeout.isError, true, badTimeout.text);
+  assert.match(badTimeout.text, /timeoutSeconds/);
 
   const closed = await server.close();
   assert.equal(closed.parseErrors.length, 0);
@@ -400,8 +462,19 @@ test('MCP stdio: long tasks return running with taskId and complete via wait_tas
   assert.equal(running.running, true);
   assert.equal(running.isError, false);
   assert.ok(running.taskId && running.taskId.startsWith('task-'));
+  assert.equal(running.timeoutSeconds, 0);
+  assert.equal(running.remainingTimeoutMs, null);
+  assert.match(first.text, /timeout_seconds: unlimited/);
+  assert.equal(first.text.includes('remaining_timeout_ms'), false);
 
   // 2) wait_task({ waitSeconds: 0 }) checks status without blocking
+  // While the task is in flight, get_config reports it via system.activeTasks.
+  const busyCfg = await server.callTool('get_config', {});
+  assert.equal(busyCfg.isError, false, busyCfg.text);
+  const busySystem = JSON.parse(busyCfg.text).system;
+  assertSystemShape(busySystem);
+  assert.ok(busySystem.activeTasks >= 1, `expected activeTasks >= 1, got ${busySystem.activeTasks}`);
+
   const peek = await server.callTool('wait_task', { taskId: running.taskId, waitSeconds: 0 });
   assert.equal(peek.isError, false, peek.text);
   const peekSummary = extractSummary(peek.text);
@@ -542,6 +615,194 @@ test('MCP stdio: notifications/cancelled aborts wait_task without killing backgr
     false,
     `cancelled request should not receive a response: ${JSON.stringify(server.messages)}`
   );
+
+  const closed = await server.close();
+  assert.equal(closed.code, 0);
+  assert.equal(closed.parseErrors.length, 0);
+});
+
+test('MCP stdio: list_tasks and list_sessions query delegation history with filters', async () => {
+  const dataDir = makeTempDir('agy-pilot-mcp-list-');
+  const workDir = makeTempDir('agy-pilot-mcp-list-work-');
+  const workDir2 = makeTempDir('agy-pilot-mcp-list-work2-');
+  const server = startMcpServer({ dataDir });
+  await initialize(server);
+
+  const reg = await server.callTool('register_custom_agent', {
+    id: 'hist-mock',
+    name: 'History Mock',
+    command: process.execPath,
+    argsTemplate: [MOCK_CLI, '--format', 'json', '--prefix', 'HIST:'],
+    resumeArgsTemplate: [
+      MOCK_CLI,
+      '--format',
+      'json',
+      '--resume',
+      '{{sessionId}}',
+      '--prefix',
+      'HIST-REWORK:',
+    ],
+    inputMode: 'stdin',
+    outputFormat: 'json',
+    resultField: 'result',
+    sessionIdField: 'meta.sessionId',
+    setAsDefault: true,
+  });
+  assert.equal(reg.isError, false, reg.text);
+
+  const regFail = await server.callTool('register_custom_agent', {
+    id: 'fail-mock',
+    name: 'Failing Mock',
+    command: process.execPath,
+    argsTemplate: [MOCK_CLI, '--format', 'json', '--error'],
+    inputMode: 'stdin',
+    outputFormat: 'json',
+  });
+  assert.equal(regFail.isError, false, regFail.text);
+
+  const briefPath = path.join(workDir, 'brief.md');
+  fs.writeFileSync(
+    briefPath,
+    '# 执行任务：实现登录校验\nSECRET_RESULT_MARKER_DO_NOT_ECHO\n补充细节\n',
+    'utf8'
+  );
+  const dispatched = await server.callTool('dispatch_task', {
+    workDir,
+    promptFile: 'brief.md',
+  });
+  assert.equal(dispatched.isError, false, dispatched.text);
+  const s1 = extractSummary(dispatched.text);
+  assert.equal(s1.ok, true);
+  assert.equal(s1.status, 'completed');
+
+  const resumed = await server.callTool('resume_task', {
+    sessionId: s1.sessionId,
+    prompt: '返工：补充边界测试',
+  });
+  assert.equal(resumed.isError, false, resumed.text);
+  const s2 = extractSummary(resumed.text);
+  assert.equal(s2.turns, 2);
+  assert.equal(s2.sessionId, s1.sessionId);
+
+  const failed = await server.callTool('dispatch_task', {
+    workDir,
+    agent: 'fail-mock',
+    prompt: '# 调研任务：会失败的任务\nSECRET_FAIL_BODY',
+  });
+  assert.equal(failed.isError, true, failed.text);
+  const failSummary = extractSummary(failed.text);
+  assert.equal(failSummary.status, 'failed');
+
+  const dispatched2 = await server.callTool('dispatch_task', {
+    workDir: workDir2,
+    prompt: '第二工作区任务',
+  });
+  assert.equal(dispatched2.isError, false, dispatched2.text);
+  const s3 = extractSummary(dispatched2.text);
+
+  // list_tasks without filters returns compact metadata for all tasks.
+  const all = await server.callTool('list_tasks', {});
+  assert.equal(all.isError, false, all.text);
+  assert.match(all.text, /=== AGY_PILOT_TASKS \(count=\d+\) ===/);
+  assert.equal(all.text.includes('SECRET_RESULT_MARKER_DO_NOT_ECHO'), false);
+  assert.equal(all.text.includes('SECRET_FAIL_BODY'), false);
+  const allPayload = extractSummary(all.text);
+  assert.equal(allPayload.count, allPayload.tasks.length);
+  assert.ok(allPayload.count >= 4, `expected >= 4 tasks, got ${allPayload.count}`);
+  const t1 = allPayload.tasks.find((t) => t.taskId === s2.taskId);
+  assert.ok(t1, 'completed resumed task should be listed');
+  assert.equal(t1.status, 'completed');
+  assert.equal(t1.agent, 'hist-mock');
+  assert.equal(t1.agentName, 'History Mock');
+  assert.equal(t1.briefTitle, '返工：补充边界测试');
+  assert.equal(t1.mode, 'edit');
+  assert.equal(t1.resumed, true);
+  assert.equal(t1.workDir, workDir);
+  assert.equal(typeof t1.createdAt, 'string');
+  assert.equal(typeof t1.updatedAt, 'string');
+  assert.equal(typeof t1.durationMs, 'number');
+  assert.equal(t1.turns, 2);
+  assert.equal(t1.exitCode, 0);
+  assert.equal(t1.timedOut, false);
+  assert.equal(t1.isError, false);
+  assert.equal(t1.sessionId, s2.sessionId);
+  assert.equal(t1.logFile, s2.logFile);
+  assert.equal('result' in t1, false);
+
+  const t0 = allPayload.tasks.find((t) => t.taskId === s1.taskId);
+  assert.ok(t0, 'original dispatched task should be listed');
+  assert.equal(t0.status, 'completed');
+  assert.equal(t0.briefTitle, '实现登录校验');
+  assert.equal(t0.resumed, false);
+  assert.equal(t0.turns, 1);
+  assert.equal(t0.sessionId, s1.sessionId);
+  assert.equal('result' in t0, false);
+
+  // status filter
+  const failedList = await server.callTool('list_tasks', { status: 'failed' });
+  const failedPayload = extractSummary(failedList.text);
+  assert.ok(failedPayload.count >= 1);
+  assert.equal(failedPayload.tasks.every((t) => t.status === 'failed'), true);
+  assert.ok(failedPayload.tasks.some((t) => t.taskId === failSummary.taskId));
+
+  // agent filter
+  const failAgentList = await server.callTool('list_tasks', { agent: 'fail-mock' });
+  const failAgentPayload = extractSummary(failAgentList.text);
+  assert.ok(failAgentPayload.count >= 1);
+  assert.equal(failAgentPayload.tasks.every((t) => t.agent === 'fail-mock'), true);
+
+  // workDir filter (path normalized)
+  const byDir = await server.callTool('list_tasks', { workDir: workDir2 });
+  const byDirPayload = extractSummary(byDir.text);
+  assert.equal(byDirPayload.count, 1);
+  assert.equal(byDirPayload.tasks[0].taskId, s3.taskId);
+  assert.equal(byDirPayload.tasks[0].briefTitle, '第二工作区任务');
+
+  // limit
+  const limited = await server.callTool('list_tasks', { limit: 1 });
+  const limitedPayload = extractSummary(limited.text);
+  assert.equal(limitedPayload.count, 1);
+  assert.equal(limitedPayload.tasks.length, 1);
+
+  const badStatus = await server.callTool('list_tasks', { status: 'bogus' });
+  assert.equal(badStatus.isError, true);
+  assert.match(badStatus.text, /status/);
+  const badLimit = await server.callTool('list_tasks', { limit: 500 });
+  assert.equal(badLimit.isError, true);
+  assert.match(badLimit.text, /limit/);
+
+  // list_sessions returns recorded sessions with filters.
+  const sessionsRes = await server.callTool('list_sessions', {});
+  assert.equal(sessionsRes.isError, false, sessionsRes.text);
+  assert.match(sessionsRes.text, /=== AGY_PILOT_SESSIONS \(count=\d+\) ===/);
+  const sessionsPayload = extractSummary(sessionsRes.text);
+  assert.equal(sessionsPayload.count, sessionsPayload.sessions.length);
+  const sess1 = sessionsPayload.sessions.find((s) => s.sessionId === s1.sessionId);
+  assert.ok(sess1, 'recorded session should be listed');
+  assert.equal(sess1.agent, 'hist-mock');
+  assert.equal(sess1.workDir, workDir);
+  assert.equal(sess1.turns, 2);
+  assert.equal(sess1.model, '');
+
+  const sessionsByAgent = await server.callTool('list_sessions', { agent: 'fail-mock' });
+  const sessionsByAgentPayload = extractSummary(sessionsByAgent.text);
+  assert.ok(sessionsByAgentPayload.count >= 1);
+  assert.equal(
+    sessionsByAgentPayload.sessions.every((s) => s.agent === 'fail-mock'),
+    true
+  );
+
+  const sessionsByDir = await server.callTool('list_sessions', { workDir: workDir2 });
+  const sessionsByDirPayload = extractSummary(sessionsByDir.text);
+  assert.equal(sessionsByDirPayload.count, 1);
+  assert.equal(sessionsByDirPayload.sessions[0].workDir, workDir2);
+
+  const sessionsLimited = await server.callTool('list_sessions', { limit: 1 });
+  assert.equal(extractSummary(sessionsLimited.text).count, 1);
+
+  const sessionsBadLimit = await server.callTool('list_sessions', { limit: 500 });
+  assert.equal(sessionsBadLimit.isError, true);
+  assert.match(sessionsBadLimit.text, /limit/);
 
   const closed = await server.close();
   assert.equal(closed.code, 0);

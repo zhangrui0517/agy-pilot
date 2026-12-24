@@ -8,7 +8,7 @@ export const BUILTIN_AGENT_IDS = ['claude', 'codex', 'opencode', 'gemini', 'qwen
 export const CUSTOM_AGENT_ID_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
 export const VALID_INPUT_MODES = ['stdin', 'arg', 'file'];
 export const VALID_OUTPUT_FORMATS = ['text', 'json', 'jsonl'];
-export const DEFAULT_TIMEOUT_SECONDS = 600;
+export const DEFAULT_TIMEOUT_SECONDS = 0;
 export const DEFAULT_MAX_RESULT_CHARS = 12000;
 export const DEFAULT_WAIT_SECONDS = 120;
 export const MAX_WAIT_SECONDS = 150;
@@ -82,7 +82,14 @@ export function normalizePositiveNumber(value, { fallback, field, max = Infinity
 }
 
 export function normalizeTimeoutSeconds(value, { fallback = DEFAULT_TIMEOUT_SECONDS } = {}) {
-  return normalizePositiveNumber(value, { fallback, field: 'timeoutSeconds', max: 86400 });
+  if (value === undefined) return fallback;
+  if (value === null) return 0;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new Error(
+      '"timeoutSeconds" must be 0 (no timeout limit) or a positive number of seconds.'
+    );
+  }
+  return value;
 }
 
 export function normalizeWaitSeconds(value, { fallback = DEFAULT_WAIT_SECONDS } = {}) {
@@ -223,7 +230,9 @@ export function normalizeConfig(raw) {
   if (typeof cfg.defaultAgent === 'string' && cfg.defaultAgent.trim()) {
     out.defaultAgent = cfg.defaultAgent.trim();
   }
-  if (
+  if (cfg.timeoutSeconds === 0 || cfg.timeoutSeconds === null) {
+    out.timeoutSeconds = 0;
+  } else if (
     typeof cfg.timeoutSeconds === 'number' &&
     Number.isFinite(cfg.timeoutSeconds) &&
     cfg.timeoutSeconds > 0

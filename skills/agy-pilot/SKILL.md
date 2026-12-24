@@ -3,8 +3,8 @@ name: agy-pilot
 description: >-
   Orchestrate external CLI coding agents (Claude Code, OpenCode, Codex, Gemini,
   Aider, Qwen or custom CLIs) through the AGY Pilot MCP tools: dispatch_task,
-  resume_task, wait_task, cancel_task, get_config, set_config,
-  register_custom_agent and remove_custom_agent. Activate for ANY task that reads/searches/modifies files, writes code, refactors, debugs, runs
+  resume_task, wait_task, cancel_task, list_tasks, list_sessions, get_config,
+  set_config, register_custom_agent and remove_custom_agent. Activate for ANY task that reads/searches/modifies files, writes code, refactors, debugs, runs
   environment/service or test/build commands, edits docs, or performs Git write
   operations — regardless of task size. Also covers choosing which agent/model
   to route to via configuration.
@@ -16,13 +16,13 @@ description: >-
 
 **全量委派、不区分任务大小**；任何委派失败必须通知用户，严禁静默降级为总控自行执行。
 
-> 工具名说明：本插件在 Antigravity 中注册的 MCP 服务名为 `core`，实际暴露的工具名形如 `mcp_agy-pilot_core_dispatch_task`。下文统一使用工具的短名（`dispatch_task`、`resume_task`、`wait_task`、`cancel_task`、`get_config`、`set_config`、`register_custom_agent`、`remove_custom_agent`），请按当前会话工具列表中的实际名称调用。
+> 工具名说明：本插件在 Antigravity 中注册的 MCP 服务名为 `core`，实际暴露的工具名形如 `mcp_agy-pilot_core_dispatch_task`。下文统一使用工具的短名（`dispatch_task`、`resume_task`、`wait_task`、`cancel_task`、`list_tasks`、`list_sessions`、`get_config`、`set_config`、`register_custom_agent`、`remove_custom_agent`），请按当前会话工具列表中的实际名称调用。
 
 ## 总控工具白名单与红线
 
 **允许（仅限派单、配置 / 会话 / 任务查询与轻量验收）**：
 
-- 调用 `get_config` 查询现状（需要可选模型时传 `includeModels: true`），调用 `dispatch_task`、`resume_task`、`wait_task`、`cancel_task` 派单、续等、取消或返工，调用 `set_config` / `register_custom_agent` / `remove_custom_agent`（需用户明确要求）调整配置；
+- 调用 `get_config` 查询现状（需要可选模型时传 `includeModels: true`），调用 `dispatch_task`、`resume_task`、`wait_task`、`cancel_task` 派单、续等、取消或返工，调用 `list_tasks` / `list_sessions` 只读查询历史或运行中的委派与会话记录，调用 `set_config` / `register_custom_agent` / `remove_custom_agent`（需用户明确要求）调整配置；
 - 向系统临时目录或 `scratch/` 写派单简报、返工单或 Artifact；
 - 轻量只读验收：`git status -sb`、`git diff --stat`、必要时的定向 `git diff -- <file>`。
 
@@ -58,7 +58,7 @@ description: >-
 | `agents.<id>.defaultMode` | 默认权限模式：`readonly` / `edit` / `full` |
 | `agents.<id>.effort` | 推理强度（`low`/`medium`/`high`/`xhigh`/`max`，当前 Claude 使用） |
 | `agents.<id>.extraArgs` | 追加到 CLI 命令行的额外参数数组 |
-| `timeoutSeconds` | 默认单次执行超时（秒，默认 600） |
+| `timeoutSeconds` | 任务执行总超时（秒，默认 `0` 表示不设超时限制；正数表示显式秒数上限，设回 `0` 恢复不限） |
 | `customAgents.<id>` | 用户自定义 CLI 定义（见 `agy-pilot-config` Skill） |
 
 - 优先级：**单次调用参数 > 全局配置 `${PLUGIN_DATA}/config.json` > 零配置自动探测**（自动探测仅在未设置 `defaultAgent` 时生效）。
@@ -66,7 +66,7 @@ description: >-
 - `maxResultChars` 不是配置项：仅作为 `dispatch_task` / `resume_task` 的单次调用参数，未传时使用内置默认值。
 - `set_config` 设置引擎级字段（`defaultModel` / `defaultMode` / `effort` / `extraArgs`）时必须显式传 `agent`，或仅复用同次调用传入的 `defaultAgent`（不会隐式使用已保存的 `defaultAgent`）。
 - 用户想切换默认智能体、默认模型或注册自定义 CLI 时，引导其运行 `/agy-pilot-config`（对应 `agy-pilot-config` Skill）；总控也可以直接调用 `set_config` / `register_custom_agent`，但必须得到用户明确确认。
-- 不确定环境时先调用 `get_config`（返回 `{ configPath, config, effective, agents }`；`effective` 含 `defaultAgent`、`timeoutSeconds`、`agentSettings`、`customAgents`、`configuredDefaultUnavailable`、`installedAgents`）；需要确切安装状态 / 版本 / 可选模型时传 `includeModels: true`（较慢）。
+- 不确定环境时先调用 `get_config`（返回 `{ configPath, config, effective, agents, system }`；`effective` 含 `defaultAgent`、`timeoutSeconds`、`agentSettings`、`customAgents`、`configuredDefaultUnavailable`、`installedAgents`；`system` 为本机资源快照，含 `totalMemoryMB`、`freeMemoryMB`、`freeMemoryRatio`、`cpuCount`、`activeTasks`、`recommendedMaxParallel`（1..4）与 `availableParallelSlots`，用于判断并行派发容量）；需要确切安装状态 / 版本 / 可选模型时传 `includeModels: true`（较慢）。
 
 ---
 
@@ -76,9 +76,9 @@ description: >-
 
 1. 明确用户目标、边界与完成标准；若需求存在关键歧义，先向用户澄清，不让执行端盲猜。
 2. 确认当前仓库根目录是否存在项目级 `AGENTS.md` / `CLAUDE.md` / 研发规范，仅记录规范文件路径供派单透传（不展开阅读源码）。项目规范仅约束产出标准，**不得覆盖**本全局委派路由。
-3. 调用 `get_config` 查看当前 `effective.defaultAgent`、`effective.configuredDefaultUnavailable`、`effective.installedAgents` 与各引擎默认模型（`effective.agentSettings`）；若没有可用引擎，提示用户先运行 `/agy-pilot-config` 或安装对应 CLI。需要确切版本 / 可选模型时传 `includeModels: true`。
+3. 调用 `get_config` 查看当前 `effective.defaultAgent`、`effective.configuredDefaultUnavailable`、`effective.installedAgents`、各引擎默认模型（`effective.agentSettings`）以及本机资源快照 `system`（`freeMemoryMB`、`recommendedMaxParallel`、`availableParallelSlots`）；若没有可用引擎，提示用户先运行 `/agy-pilot-config` 或安装对应 CLI。需要确切版本 / 可选模型时传 `includeModels: true`。
 4. **大 / 未知代码库先侦察**：不了解目录与实现细节时，先派一轮只读侦察任务（`mode: "readonly"`，默认沿用默认引擎；需要时可在该轮显式传 `agent` / `model`）摸清文件位置、调用链与改动点。
-5. **拆分可并行子任务**：确保并行任务的写文件集合互不重叠；若存在同仓并行写需求，使用 `worktree` 参数隔离，完成后由总控审核并合入（仅支持 worktree 的引擎可用，如 `claude`、`codex`、`opencode`、`gemini`）。
+5. **优先评估并行并拆分**：不要默认只派 1 个智能体。当 `system.recommendedMaxParallel >= 2` 且 `system.availableParallelSlots >= 2`，且子任务逻辑独立（多模块只读调研、互不依赖的子功能 / 测试编写、实现与独立交叉审查等）时，主动拆分为多个子任务并行派发，并发数不超过可用槽位；内存不足时自动退回单智能体串行。并行任务写文件集合必须互不重叠；若存在同仓并行写需求，对支持 worktree 的引擎（`claude`、`codex`、`opencode`、`gemini`）使用独立 `worktree` 参数隔离，完成后由总控审核并合入；强串行依赖或单点极小改动不强行拆分。
 
 ### 步骤 2：编写任务简报
 
@@ -90,7 +90,9 @@ description: >-
 
 ### 步骤 3：派发执行
 
-通过 MCP 工具 `dispatch_task` 执行（路由优先级：入参 `agent` > 全局配置中的 `defaultAgent` > 零配置自动探测；`model` / `mode` / `effort` 按入参 > 该引擎的全局配置 > 引擎默认解析；`timeoutSeconds` 按入参 > 全局 `timeoutSeconds` > 内置默认 600）：
+**派单前播报**：在调用 `dispatch_task` / `resume_task`（或 `wait_task` 续等）前，总控先向用户输出 **1 行简短播报**，标明本次委派的引擎、权限模式与任务意图（如 `派发 → claude · edit · 实现登录接口`）。任务运行与完成后的结构化记录卡片由插件内置 `hooks.json` 自动内联渲染（引擎、模式、任务简述、`taskId`、`sessionId`、状态、耗时、轮次、费用、日志链接），总控无需手工重复大段元数据；需要回看时调用只读工具 `list_tasks` / `list_sessions`。
+
+通过 MCP 工具 `dispatch_task` 执行（路由优先级：入参 `agent` > 全局配置中的 `defaultAgent` > 零配置自动探测；`model` / `mode` / `effort` 按入参 > 该引擎的全局配置 > 引擎默认解析；`timeoutSeconds` 按入参 > 全局 `timeoutSeconds` > 内置默认 `0`（不限制超时）；显式传 `0` 可覆盖全局正数配置为不限时）：
 
 ```json
 // 1) 只读调研 / 代码库侦察（不修改任何文件）
@@ -118,7 +120,7 @@ description: >-
 }
 ```
 
-可选参数：`prompt`（短任务直接传文本，与 `promptFile` 二选一）、`effort`、`extraArgs`、`timeoutSeconds`（单次 CLI 总超时，默认 600s）、`waitSeconds`（单次 MCP 调用最大等待窗口，默认 120s、上限 150s，安全低于 Antigravity 3 分钟 MCP 调用超时；传 `0` 可立即异步返回 `taskId`）、`maxResultChars`（仅作为单次调用参数，未传使用内置默认值）、`appendSystemPrompt`（当前 Claude 使用）。
+可选参数：`prompt`（短任务直接传文本，与 `promptFile` 二选一）、`effort`、`extraArgs`、`timeoutSeconds`（单次 CLI 执行总超时，默认 `0` 表示不设超时限制；正数表示显式秒数上限，设回 `0` 恢复不限）、`waitSeconds`（单次 MCP 调用最大等待窗口，默认 120s、上限 150s，安全低于 Antigravity 3 分钟 MCP 调用超时；传 `0` 可立即异步返回 `taskId`）、`maxResultChars`（仅作为单次调用参数，未传使用内置默认值）、`appendSystemPrompt`（当前 Claude 使用）。
 
 **长任务续等与取消（规避 3 分钟 MCP 超时）**：
 - `dispatch_task` 与 `resume_task` 默认单次最多等待 `waitSeconds: 120` 秒：
@@ -132,8 +134,8 @@ description: >-
 }
 ```
 
-- 若 `wait_task` 仍返回 `status: "running"`，继续调用 `wait_task` 直到返回终态（`completed` / `failed` / `cancelled`）或触发总超时 `timeoutSeconds`；若确认任务卡死或不再需要，可调用 `cancel_task({ "taskId": "<taskId>" })` 终止其进程树。
-- 并行派发多个互不重叠的子任务时，可在 `dispatch_task` 中传 `waitSeconds: 0` 立即获取各自的 `taskId`，再依次 `wait_task` 回收结果。
+- 若 `wait_task` 仍返回 `status: "running"`，继续调用 `wait_task` 直到返回终态（`completed` / `failed` / `cancelled`）；任务默认不设总超时（`timeoutSeconds: 0`），可无限续等直到任务自然结束，只有显式设置了正数 `timeoutSeconds` 时才会触发总超时 `timedOut: true`；若确认任务卡死或不再需要，可调用 `cancel_task({ "taskId": "<taskId>" })` 终止其进程树。
+- **并行多智能体派发**：不要默认只派 1 个智能体。当 `get_config` 返回的 `system` 显示 `recommendedMaxParallel >= 2` 且 `availableParallelSlots >= 2` 时，对逻辑独立且写文件集合互不重叠的子任务（或跨引擎混合派发），为每个子任务分别写独立简报并传 `waitSeconds: 0` 连续异步拉起（可同引擎多会话，也可按专长混用已安装的多个引擎），记录各自 `taskId`，再依次用 `wait_task` 阻塞回收并统一验收；派发前 1 行播报列出并行子任务概况。空闲内存不足或任务强串行时退回单智能体串行。
 
 **默认引擎不可用时的结构化错误**（不会静默回退到其他引擎）：
 
@@ -235,10 +237,10 @@ description: >-
 
 ## 常见场景路由建议
 
-- **只读调研 / 代码审查**：`mode: "readonly"`，默认沿用默认引擎；需要时在单次调用中显式指定 `agent` / `model`。
-- **功能实现 / Bug 修复 / 重构**：`mode: "edit"`，按默认智能体与默认模型执行；大任务先侦察再实施。
-- **单文件小改动 / 文案修订 / 1 行修复**：同样委派 `mode: "edit"`，不因任务小而由总控直接修改。
+- **只读调研 / 代码审查**：`mode: "readonly"`，默认沿用默认引擎；需要时在单次调用中显式指定 `agent` / `model`。多模块调研在内存允许（`system.recommendedMaxParallel >= 2` 且 `availableParallelSlots >= 2`）时应并行派发多个只读智能体。
+- **功能实现 / Bug 修复 / 重构**：`mode: "edit"`，按默认智能体与默认模型执行；大任务先侦察再实施。互不依赖的子功能 / 测试编写可并行派发多个智能体（可同引擎多会话，也可在本机装有多个引擎时混合派发）。
+- **单文件小改动 / 文案修订 / 1 行修复**：同样委派 `mode: "edit"`，不因任务小而由总控直接修改；单点极小改动不强行拆分。
 - **环境 / 服务操作、测试 / 构建、排错、Git 写操作、文档修改**：一律委派执行引擎，总控不代跑。
-- **跨模块契约 / 权限 / 数据迁移（L3 高风险）**：实施完成后可选追加一轮 `mode: "readonly"` 的独立交叉审查会话。
-- **同仓并行写任务**：拆给不同引擎并分别指定 `worktree`（引擎支持时）。
+- **跨模块契约 / 权限 / 数据迁移（L3 高风险）**：实施完成后可选追加一轮 `mode: "readonly"` 的独立交叉审查会话（可与实现并行的独立审查并行派发）。
+- **同仓并行写任务**：在内存与槽位允许时拆给多个子任务（可跨引擎），并对支持 worktree 的引擎分别指定 `worktree` 隔离；空闲内存不足时自动退回单智能体串行。
 - **显存 / 额度受限或需要特定模型**：用户在 `/agy-pilot-config` 中为具体引擎配置 `defaultModel`，或在单次 `dispatch_task` 中传 `model`。

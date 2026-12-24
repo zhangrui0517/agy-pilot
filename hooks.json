@@ -1,0 +1,25 @@
+{
+  "agy-pilot-delegation-display": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node \"hooks/delegation-card.mjs\"",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node \"hooks/delegation-card.mjs\"",
+        "timeout": 10
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "node \"hooks/delegation-card.mjs\"",
+        "timeout": 10
+      }
+    ]
+  }
+}

@@ -22,7 +22,8 @@ import {
   parseCustomOutput,
   normalizeCustomDefinition,
 } from '../server/adapters/custom.mjs';
-import { createAdapterRegistry, resolveActiveAgent } from '../server/adapters/registry.mjs';
+import { createAdapterRegistry, resolveActiveAgent, probeAdapter, DETECTION_PRIORITY } from '../server/adapters/registry.mjs';
+import { findExecutable } from '../server/exec-utils.mjs';
 
 const ctx = (over = {}) => ({
   prompt: '请检查 repo',
@@ -625,17 +626,36 @@ test('custom adapter: output parsing for json, jsonl and text formats', () => {
   assert.equal(textFail.text, 'oops');
 });
 
-test('registry merges builtins and custom agents and resolves active agent', () => {
-  const merged = {
+function makeFakeAdapter(id, command, extra = {}) {
+  return {
+    id,
+    name: id,
+    command,
+    builtin: false,
+    custom: true,
+    defaultMode: 'edit',
+    defaultModel: '',
+    supportsSessionResume: false,
+    supportsWorktree: false,
+    supportsReadonly: true,
+    ...extra,
+  };
+}
+
+function makeFakeRegistry(adapters) {
+  const map = new Map(adapters.map((a) => [a.id, a]));
+  return {
+    all: adapters,
+    builtins: adapters.filter((a) => a.builtin),
+    customs: adapters.filter((a) => a.custom),
+    get: (id) => map.get(id) || null,
+    has: (id) => map.has(id),
+  };
+}
+
+test('registry merges builtins and custom agents', () => {
+  const config = {
     defaultAgent: '',
-    agents: {
-      claude: { enabled: false },
-      codex: { enabled: false },
-      opencode: { enabled: false },
-      gemini: { enabled: false },
-      qwen: { enabled: false },
-      aider: { enabled: false },
-    },
     customAgents: {
       mynode: {
         id: 'mynode',
@@ -646,7 +666,7 @@ test('registry merges builtins and custom agents and resolves active agent', () 
       },
     },
   };
-  const registry = createAdapterRegistry(merged);
+  const registry = createAdapterRegistry(config);
   assert.deepEqual(
     registry.all.map((a) => a.id),
     ['claude', 'codex', 'opencode', 'gemini', 'qwen', 'aider', 'mynode']
@@ -654,23 +674,116 @@ test('registry merges builtins and custom agents and resolves active agent', () 
   assert.ok(registry.get('mynode').custom);
   assert.equal(registry.get('claude').builtin, true);
   assert.equal(registry.get('missing'), null);
+});
 
-  const auto = resolveActiveAgent(merged, registry);
-  assert.equal(auto.agentId, 'mynode');
-  assert.equal(auto.source, 'auto-detected');
+test('probeAdapter reports install state, capabilities and optional models without enabled flag', async () => {
+  const adapter = {
+    id: 'fake',
+    name: 'Fake',
+    command: process.execPath,
+    builtin: false,
+    custom: true,
+    defaultMode: 'edit',
+    defaultModel: '',
+    supportsSessionResume: true,
+    supportsWorktree: false,
+    supportsReadonly: true,
+    async listModels() {
+      return ['fake-model-1', 'fake-model-2'];
+    },
+  };
+  const config = {
+    defaultAgent: 'fake',
+    agents: {
+      fake: { defaultModel: 'cfg-model', defaultMode: 'readonly', effort: 'high', extraArgs: ['--x'] },
+    },
+  };
+  const without = await probeAdapter(adapter, config, { includeModels: false });
+  assert.equal(without.installed, true);
+  assert.equal(without.isDefault, true);
+  assert.equal(without.defaultModel, 'cfg-model');
+  assert.equal(without.defaultMode, 'readonly');
+  assert.equal(without.defaultEffort, 'high');
+  assert.equal('enabled' in without, false);
+  assert.deepEqual(without.models, []);
 
-  const configured = resolveActiveAgent({ ...merged, defaultAgent: 'mynode' }, registry);
-  assert.equal(configured.agentId, 'mynode');
-  assert.equal(configured.source, 'configured');
+  const withModels = await probeAdapter(adapter, config, { includeModels: true });
+  assert.deepEqual(withModels.models, ['fake-model-1', 'fake-model-2']);
+  assert.equal('enabled' in withModels, false);
+});
 
-  const unavailable = resolveActiveAgent({ ...merged, defaultAgent: 'ghost' }, registry);
-  assert.equal(unavailable.agentId, 'mynode');
-  assert.equal(unavailable.configuredUnavailable, 'ghost');
+test('resolveActiveAgent never falls back when configured default or requested agent is unavailable', () => {
+  const registry = makeFakeRegistry([
+    makeFakeAdapter('missingcl', 'agy-pilot-definitely-missing-cli-xyz'),
+    makeFakeAdapter('mynode', process.execPath),
+  ]);
+
+  const configuredMissing = resolveActiveAgent({ defaultAgent: 'missingcl' }, registry);
+  assert.equal(configuredMissing.agentId, '');
+  assert.equal(configuredMissing.adapter, null);
+  assert.equal(configuredMissing.source, 'unavailable');
+  assert.equal(configuredMissing.configuredDefaultUnavailable, 'missingcl');
+  assert.deepEqual(configuredMissing.installedAgents, ['mynode']);
+  assert.match(configuredMissing.reason, /not installed/);
+
+  const configuredUnknown = resolveActiveAgent({ defaultAgent: 'ghost' }, registry);
+  assert.equal(configuredUnknown.adapter, null);
+  assert.equal(configuredUnknown.configuredDefaultUnavailable, 'ghost');
+  assert.deepEqual(configuredUnknown.installedAgents, ['mynode']);
+  assert.match(configuredUnknown.reason, /not registered/);
+
+  const configuredInstalled = resolveActiveAgent({ defaultAgent: 'mynode' }, registry);
+  assert.equal(configuredInstalled.agentId, 'mynode');
+  assert.equal(configuredInstalled.source, 'configured');
+  assert.equal(configuredInstalled.adapter.id, 'mynode');
+  assert.equal(configuredInstalled.configuredDefaultUnavailable, '');
+
+  const explicit = resolveActiveAgent({ defaultAgent: '' }, registry, 'mynode');
+  assert.equal(explicit.agentId, 'mynode');
+  assert.equal(explicit.source, 'explicit');
+  assert.equal(explicit.adapter.id, 'mynode');
+
+  const explicitMissing = resolveActiveAgent({ defaultAgent: 'mynode' }, registry, 'missingcl');
+  assert.equal(explicitMissing.agentId, '');
+  assert.equal(explicitMissing.adapter, null);
+  assert.equal(explicitMissing.configuredDefaultUnavailable, '');
+  assert.match(explicitMissing.reason, /not installed/);
+  assert.deepEqual(explicitMissing.installedAgents, ['mynode']);
+
+  const explicitUnknown = resolveActiveAgent({ defaultAgent: 'mynode' }, registry, 'ghost');
+  assert.equal(explicitUnknown.adapter, null);
+  assert.match(explicitUnknown.reason, /Unknown agent/);
 
   const none = resolveActiveAgent(
-    { ...merged, customAgents: {} },
-    createAdapterRegistry({ ...merged, customAgents: {} })
+    { defaultAgent: '' },
+    makeFakeRegistry([makeFakeAdapter('missingcl', 'agy-pilot-definitely-missing-cli-xyz')])
   );
   assert.equal(none.agentId, '');
   assert.equal(none.source, 'none');
+  assert.equal(none.adapter, null);
+  assert.deepEqual(none.installedAgents, []);
+});
+
+test('resolveActiveAgent zero-config auto-detects the first installed agent', () => {
+  const registry = makeFakeRegistry([
+    makeFakeAdapter('missingcl', 'agy-pilot-definitely-missing-cli-xyz'),
+    makeFakeAdapter('mynode', process.execPath),
+  ]);
+  const auto = resolveActiveAgent({ defaultAgent: '' }, registry);
+  assert.equal(auto.agentId, 'mynode');
+  assert.equal(auto.source, 'auto-detected');
+  assert.equal(auto.adapter.id, 'mynode');
+  assert.equal(auto.configuredDefaultUnavailable, '');
+  assert.deepEqual(auto.installedAgents, ['mynode']);
+
+  const real = createAdapterRegistry({});
+  const realResult = resolveActiveAgent({ defaultAgent: '' }, real);
+  const expected =
+    DETECTION_PRIORITY.find((id) => {
+      const adapter = real.get(id);
+      return adapter && findExecutable(adapter.command);
+    }) || '';
+  assert.equal(realResult.agentId, expected);
+  assert.equal(realResult.configuredDefaultUnavailable, '');
+  if (expected) assert.equal(realResult.source, 'auto-detected');
 });

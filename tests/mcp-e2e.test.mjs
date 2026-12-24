@@ -4,6 +4,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeTempDir, startMcpServer, sleep, extractSummary, MOCK_CLI } from './helpers.mjs';
 
+const EFFECTIVE_KEYS = [
+  'agentSettings',
+  'configuredDefaultUnavailable',
+  'customAgents',
+  'defaultAgent',
+  'installedAgents',
+  'timeoutSeconds',
+];
+
+function assertEffectiveShape(effective) {
+  assert.deepEqual(Object.keys(effective).sort(), EFFECTIVE_KEYS);
+}
+
 async function initialize(server, protocolVersion = '2025-06-18') {
   const res = await server.request('initialize', {
     protocolVersion,
@@ -23,7 +36,7 @@ test('MCP stdio: initialize echo, ping, tools/list, protocol errors and stdout p
   assert.equal(init.result.protocolVersion, '2025-06-18');
   assert.deepEqual(init.result.capabilities, { tools: { listChanged: false } });
   assert.equal(init.result.serverInfo.name, 'agy-pilot');
-  assert.equal(init.result.serverInfo.version, '0.1.0');
+  assert.equal(init.result.serverInfo.version, '0.2.0');
   assert.equal(typeof init.result.instructions, 'string');
 
   const ping = await server.request('ping');
@@ -38,7 +51,6 @@ test('MCP stdio: initialize echo, ping, tools/list, protocol errors and stdout p
   const list = await server.request('tools/list');
   const names = list.result.tools.map((t) => t.name).sort();
   assert.deepEqual(names, [
-    'detect_agents',
     'dispatch_task',
     'get_config',
     'register_custom_agent',
@@ -53,8 +65,29 @@ test('MCP stdio: initialize echo, ping, tools/list, protocol errors and stdout p
     assert.equal(typeof tool.inputSchema.properties, 'object');
   }
 
+  const byName = Object.fromEntries(list.result.tools.map((t) => [t.name, t]));
+  assert.deepEqual(Object.keys(byName.get_config.inputSchema.properties), ['includeModels']);
+  assert.deepEqual(
+    Object.keys(byName.set_config.inputSchema.properties).sort(),
+    ['agent', 'defaultAgent', 'defaultMode', 'defaultModel', 'effort', 'extraArgs', 'timeoutSeconds']
+  );
+  assert.deepEqual(Object.keys(byName.remove_custom_agent.inputSchema.properties), ['id']);
+  assert.deepEqual([...byName.register_custom_agent.inputSchema.required].sort(), ['command', 'id']);
+  assert.equal('scope' in byName.register_custom_agent.inputSchema.properties, false);
+  assert.equal('workDir' in byName.register_custom_agent.inputSchema.properties, false);
+  assert.match(
+    byName.register_custom_agent.inputSchema.properties.inputMode.description,
+    /\{\{prompt\}\}/
+  );
+  assert.match(byName.register_custom_agent.inputSchema.properties.inputMode.description, /infer/i);
+
   const unknownMethod = await server.request('does/not/exist');
   assert.equal(unknownMethod.error.code, -32601);
+
+  const retiredToolName = ['detect', 'agents'].join('_');
+  const removedDetect = await server.request('tools/call', { name: retiredToolName, arguments: {} });
+  assert.equal(removedDetect.error.code, -32602);
+  assert.match(removedDetect.error.message, /Unknown tool/);
 
   const unknownTool = await server.request('tools/call', { name: 'nope', arguments: {} });
   assert.equal(unknownTool.error.code, -32602);
@@ -87,21 +120,40 @@ test('MCP stdio: initialize echo, ping, tools/list, protocol errors and stdout p
   assert.equal(closed.messages[0].error.code, -32700);
 });
 
-test('MCP stdio: config tools persist global/project settings and validate input', async () => {
+test('MCP stdio: config tools persist global settings, validate input and report agent status', async () => {
   const dataDir = makeTempDir('agy-pilot-mcp-');
-  const workDir = makeTempDir('agy-pilot-mcp-work-');
   const server = startMcpServer({ dataDir });
   await initialize(server);
 
   const initial = await server.callTool('get_config', {});
-  assert.equal(initial.isError, false);
+  assert.equal(initial.isError, false, initial.text);
   const cfg0 = JSON.parse(initial.text);
-  assert.equal(cfg0.dataDir, path.resolve(dataDir));
-  assert.equal(cfg0.globalConfigExists, false);
+  assert.equal(cfg0.configPath, path.join(path.resolve(dataDir), 'config.json'));
+  assert.deepEqual(cfg0.config, {
+    defaultAgent: '',
+    timeoutSeconds: 600,
+    agents: {},
+    customAgents: {},
+  });
+  assertEffectiveShape(cfg0.effective);
   assert.equal(cfg0.effective.defaultAgent, '');
-  assert.ok(Array.isArray(cfg0.effective.availableAgents));
+  assert.equal(cfg0.effective.timeoutSeconds, 600);
+  assert.equal(cfg0.effective.configuredDefaultUnavailable, '');
+  assert.ok(Array.isArray(cfg0.effective.installedAgents));
+  assert.ok(Array.isArray(cfg0.agents));
+  assert.equal(cfg0.agents.length, 6);
+  for (const agent of cfg0.agents) {
+    assert.equal(typeof agent.installed, 'boolean');
+    assert.equal(typeof agent.path, 'string');
+    assert.equal(typeof agent.version, 'string');
+    assert.equal('enabled' in agent, false);
+    assert.equal(typeof agent.capabilities.supportsSessionResume, 'boolean');
+    assert.equal(typeof agent.capabilities.supportsWorktree, 'boolean');
+    assert.equal(typeof agent.capabilities.supportsReadonly, 'boolean');
+    assert.ok(Array.isArray(agent.models));
+  }
   for (const id of ['claude', 'codex', 'opencode', 'gemini', 'qwen', 'aider']) {
-    assert.ok(cfg0.effective.availableAgents.includes(id), `missing builtin ${id}`);
+    assert.ok(id in cfg0.effective.agentSettings, `missing agentSettings ${id}`);
   }
 
   const saved = await server.callTool('set_config', {
@@ -111,56 +163,36 @@ test('MCP stdio: config tools persist global/project settings and validate input
     defaultMode: 'edit',
     effort: 'high',
     extraArgs: ['--verbose'],
-    reconAgent: 'claude',
-    reconModel: 'claude-haiku',
     timeoutSeconds: 600,
   });
   assert.equal(saved.isError, false, saved.text);
-  const cfg1 = JSON.parse(saved.text).config;
+  const savedPayload = JSON.parse(saved.text);
+  assert.equal(savedPayload.saved, true);
+  assert.equal(savedPayload.filePath, path.join(path.resolve(dataDir), 'config.json'));
+  const cfg1 = savedPayload.config;
+  assertEffectiveShape(cfg1.effective);
+  assert.equal(cfg1.configPath, path.join(path.resolve(dataDir), 'config.json'));
   assert.equal(cfg1.effective.defaultAgent, 'claude');
-  assert.equal(cfg1.effective.defaultModels.claude, 'claude-sonnet-4-5');
+  assert.equal(cfg1.effective.agentSettings.claude.defaultModel, 'claude-sonnet-4-5');
   assert.equal(cfg1.effective.agentSettings.claude.defaultMode, 'edit');
   assert.equal(cfg1.effective.agentSettings.claude.effort, 'high');
   assert.deepEqual(cfg1.effective.agentSettings.claude.extraArgs, ['--verbose']);
-  assert.equal(cfg1.effective.reconAgent, 'claude');
-  assert.equal(cfg1.effective.reconModel, 'claude-haiku');
   assert.equal(cfg1.effective.timeoutSeconds, 600);
 
-  const proj = await server.callTool('set_config', {
-    scope: 'project',
-    workDir,
-    agent: 'claude',
-    defaultModel: 'claude-project-model',
-    defaultMode: 'readonly',
-  });
-  assert.equal(proj.isError, false, proj.text);
-  const cfgProj = JSON.parse((await server.callTool('get_config', { workDir })).text);
-  assert.equal(cfgProj.projectConfigExists, true);
-  assert.equal(cfgProj.effective.defaultModels.claude, 'claude-project-model');
-  assert.equal(cfgProj.effective.agentSettings.claude.defaultMode, 'readonly');
-  assert.equal(cfgProj.effective.agentSettings.claude.effort, 'high');
-  assert.equal(cfgProj.effective.timeoutSeconds, 600);
+  // Saved defaultAgent is never used implicitly for agent-level fields.
+  const implicit = await server.callTool('set_config', { defaultModel: 'should-fail' });
+  assert.equal(implicit.isError, true, implicit.text);
+  assert.match(implicit.text, /agent/i);
 
   const badMode = await server.callTool('set_config', { agent: 'claude', defaultMode: 'invalid' });
   assert.equal(badMode.isError, true);
   assert.match(badMode.text, /Invalid defaultMode/);
+  const badEffort = await server.callTool('set_config', { agent: 'claude', effort: 'ultra' });
+  assert.equal(badEffort.isError, true);
+  assert.match(badEffort.text, /Invalid effort/);
   const badAgent = await server.callTool('set_config', { defaultAgent: 'ghost' });
   assert.equal(badAgent.isError, true);
   assert.match(badAgent.text, /Unknown agent/);
-
-  const detect = await server.callTool('detect_agents', {});
-  assert.equal(detect.isError, false, detect.text);
-  const detected = JSON.parse(detect.text);
-  assert.equal(detected.agents.length, 6);
-  for (const agent of detected.agents) {
-    assert.equal(typeof agent.installed, 'boolean');
-    assert.equal(typeof agent.path, 'string');
-    assert.equal(typeof agent.version, 'string');
-    assert.equal(typeof agent.capabilities.supportsSessionResume, 'boolean');
-    assert.equal(typeof agent.capabilities.supportsWorktree, 'boolean');
-    assert.equal(typeof agent.capabilities.supportsReadonly, 'boolean');
-    assert.ok(Array.isArray(agent.models));
-  }
 
   const closed = await server.close();
   assert.equal(closed.parseErrors.length, 0);
@@ -254,7 +286,7 @@ test('MCP stdio: one set_config call sets defaultAgent and its defaultModel', as
   assert.equal(first.isError, false, first.text);
   const cfg1 = JSON.parse(first.text).config;
   assert.equal(cfg1.effective.defaultAgent, 'claude');
-  assert.equal(cfg1.effective.defaultModels.claude, 'claude-sonnet-4-5');
+  assert.equal(cfg1.effective.agentSettings.claude.defaultModel, 'claude-sonnet-4-5');
 
   const second = await server.callTool('set_config', {
     defaultAgent: 'opencode',
@@ -263,8 +295,8 @@ test('MCP stdio: one set_config call sets defaultAgent and its defaultModel', as
   assert.equal(second.isError, false, second.text);
   const cfg2 = JSON.parse(second.text).config;
   assert.equal(cfg2.effective.defaultAgent, 'opencode');
-  assert.equal(cfg2.effective.defaultModels.opencode, 'anthropic/claude-sonnet-4-5');
-  assert.equal(cfg2.effective.defaultModels.claude, 'claude-sonnet-4-5');
+  assert.equal(cfg2.effective.agentSettings.opencode.defaultModel, 'anthropic/claude-sonnet-4-5');
+  assert.equal(cfg2.effective.agentSettings.claude.defaultModel, 'claude-sonnet-4-5');
 
   const closed = await server.close();
   assert.equal(closed.parseErrors.length, 0);
@@ -275,7 +307,50 @@ test('MCP stdio: --data-dir omitted falls back to PLUGIN_DATA', async () => {
   const server = startMcpServer({ env: { PLUGIN_DATA: dataDir } });
   await initialize(server);
   const cfg = JSON.parse((await server.callTool('get_config', {})).text);
-  assert.equal(cfg.dataDir, path.resolve(dataDir));
+  assert.equal(cfg.configPath, path.join(path.resolve(dataDir), 'config.json'));
+  const closed = await server.close();
+  assert.equal(closed.parseErrors.length, 0);
+});
+
+test('MCP stdio: get_config supports includeModels with deduped effective payload', async () => {
+  const dataDir = makeTempDir('agy-pilot-mcp-');
+  const prevPath = process.env.PATH;
+  let server;
+  try {
+    process.env.PATH = '';
+    server = startMcpServer({ dataDir });
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+  }
+  await initialize(server);
+
+  const base = await server.callTool('get_config', {});
+  assert.equal(base.isError, false, base.text);
+  const basePayload = JSON.parse(base.text);
+  assertEffectiveShape(basePayload.effective);
+  assert.deepEqual(basePayload.effective.installedAgents, []);
+  assert.ok(Array.isArray(basePayload.agents));
+  assert.equal(basePayload.agents.length, 6);
+  for (const agent of basePayload.agents) {
+    assert.equal(agent.installed, false);
+    assert.deepEqual(agent.models, []);
+  }
+
+  const withModels = await server.callTool('get_config', { includeModels: true });
+  assert.equal(withModels.isError, false, withModels.text);
+  const modelsPayload = JSON.parse(withModels.text);
+  assertEffectiveShape(modelsPayload.effective);
+  assert.deepEqual(modelsPayload.effective.installedAgents, []);
+  assert.ok(Array.isArray(modelsPayload.agents));
+  for (const agent of modelsPayload.agents) {
+    assert.ok(Array.isArray(agent.models));
+  }
+
+  const badFlag = await server.callTool('get_config', { includeModels: 'yes' });
+  assert.equal(badFlag.isError, true);
+  assert.match(badFlag.text, /includeModels/);
+
   const closed = await server.close();
   assert.equal(closed.parseErrors.length, 0);
 });

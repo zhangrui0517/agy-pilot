@@ -3,9 +3,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {
   resolveDataDir,
-  readConfigs,
-  mergeConfigs,
+  readConfig,
   normalizeAgentSettings,
+  normalizeMode,
+  normalizeEffort,
+  normalizeExtraArgs,
+  normalizeTimeoutSeconds,
+  normalizePositiveNumber,
   setConfig as storeSetConfig,
   registerCustomAgent as storeRegisterCustomAgent,
   removeCustomAgent as storeRemoveCustomAgent,
@@ -18,18 +22,9 @@ import { recordSession, findSession, sessionsFilePath } from './session-store.mj
 import { findExecutable, runProcess, writeLog, truncateText } from './exec-utils.mjs';
 import { createAdapterRegistry, resolveActiveAgent, detectAllAgents } from './adapters/registry.mjs';
 
-const AGENT_SETTING_KEYS = ['defaultModel', 'defaultMode', 'effort', 'extraArgs', 'enabled'];
-
 const workDirProp = {
   type: 'string',
-  description:
-    'Absolute path to the project working directory. Required for dispatch_task; optional for config tools (enables project-level overrides in <workDir>/.agents/agy-pilot.json).',
-};
-const scopeProp = {
-  type: 'string',
-  enum: ['global', 'project'],
-  description:
-    'Where to persist settings: "global" (default, PLUGIN_DATA/config.json) or "project" (requires workDir, stored in <workDir>/.agents/agy-pilot.json).',
+  description: 'Absolute path to the project working directory.',
 };
 const modeProp = {
   type: 'string',
@@ -59,36 +54,15 @@ const templateProp = (description) => ({
 
 export const TOOL_DEFINITIONS = [
   {
-    name: 'detect_agents',
+    name: 'get_config',
     description:
-      'Detect installed CLI agents (built-in: claude, codex, opencode, gemini, qwen, aider; plus registered custom agents). Returns install status, executable path, version, capabilities, per-agent default model/mode and optionally available models.',
+      'Read the global configuration (PLUGIN_DATA/config.json), the resolved effective settings (default agent, timeout, per-agent defaults, custom agents, configuredDefaultUnavailable and installedAgents) and detect all built-in and custom CLI agents (install status, executable path, version, capabilities and optionally available models).',
     inputSchema: {
       type: 'object',
       properties: {
         includeModels: {
           type: 'boolean',
           description: 'Also probe available models for each installed agent (slower).',
-        },
-        workDir: {
-          type: 'string',
-          description:
-            'Optional project directory; when given, project-level config overrides are included.',
-        },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'get_config',
-    description:
-      'Read the global and project configuration, the merged effective settings (default agent, per-agent default model/mode, active agent resolved by installation + priority) and custom agent definitions.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        workDir: {
-          type: 'string',
-          description:
-            'Optional project directory whose .agents/agy-pilot.json is merged over the global config.',
         },
       },
       additionalProperties: false,
@@ -97,19 +71,19 @@ export const TOOL_DEFINITIONS = [
   {
     name: 'set_config',
     description:
-      'Validate and persist AGY Pilot settings. Can set the default agent (and its defaultModel/defaultMode in the same call), default agent for recon, timeout, and per-agent defaults (defaultModel, defaultMode, effort, extraArgs, enabled). When "agent" is omitted, agent-level fields target the new defaultAgent if defaultAgent is passed, otherwise the currently configured or auto-detected agent. Scope "project" writes <workDir>/.agents/agy-pilot.json.',
+      'Validate and persist global AGY Pilot settings. Can set the default agent, timeout and per-agent defaults (defaultModel, defaultMode, effort, extraArgs). Agent-level fields target "agent", or defaultAgent passed in the same call; the saved defaultAgent is never used implicitly. Empty defaultAgent clears it so zero-config auto-detection takes over.',
     inputSchema: {
       type: 'object',
       properties: {
-        scope: scopeProp,
-        workDir: workDirProp,
         defaultAgent: {
           type: 'string',
-          description: 'Agent id used by dispatch_task when no explicit agent is given (e.g. "claude", "codex", or a custom id). Empty string clears it (falls back to auto-detect).',
+          description:
+            'Agent id used by dispatch_task when no explicit agent is given (e.g. "claude", "codex", or a custom id). Empty string clears it (falls back to auto-detect when no agent is configured).',
         },
         agent: {
           type: 'string',
-          description: 'Target agent id for the per-agent fields below (defaults to the effective defaultAgent).',
+          description:
+            'Target agent id for the per-agent fields below. Required when setting agent-level fields unless defaultAgent is passed in the same call.',
         },
         defaultModel: {
           type: 'string',
@@ -126,21 +100,9 @@ export const TOOL_DEFINITIONS = [
           description: 'Default reasoning effort for the target agent. Empty string clears it.',
         },
         extraArgs: extraArgsProp,
-        enabled: {
-          type: 'boolean',
-          description: 'Whether the target agent participates in auto-detection.',
-        },
         timeoutSeconds: {
           type: 'number',
           description: `Default execution timeout in seconds (default ${DEFAULT_TIMEOUT_SECONDS}).`,
-        },
-        reconAgent: {
-          type: 'string',
-          description: 'Recommended agent id for read-only recon tasks (used by the skill workflow). Empty string clears it.',
-        },
-        reconModel: {
-          type: 'string',
-          description: 'Recommended model for read-only recon tasks. Empty string clears it.',
         },
       },
       additionalProperties: false,
@@ -149,17 +111,18 @@ export const TOOL_DEFINITIONS = [
   {
     name: 'register_custom_agent',
     description:
-      'Register or update a custom CLI agent definition. Placeholders available in argsTemplate/resumeArgsTemplate: {{prompt}}, {{promptFile}}, {{model}}, {{sessionId}}, {{workDir}}, {{mode}}. Providing resumeArgsTemplate enables native session resume.',
+      'Register or update a custom CLI agent definition. Placeholders available in argsTemplate/resumeArgsTemplate: {{prompt}}, {{promptFile}}, {{model}}, {{sessionId}}, {{workDir}}, {{mode}}. Providing resumeArgsTemplate enables native session resume. Omit "name" to default it to "id".',
     inputSchema: {
       type: 'object',
       properties: {
-        scope: scopeProp,
-        workDir: workDirProp,
         id: {
           type: 'string',
           description: 'Unique agent id (letters, digits, "_" or "-", starting with a letter; must not collide with built-in ids).',
         },
-        name: { type: 'string', description: 'Human-readable agent name.' },
+        name: {
+          type: 'string',
+          description: 'Optional human-readable agent name; defaults to id when omitted or blank.',
+        },
         command: { type: 'string', description: 'Executable name or path to run (e.g. "my-agent" or "node").' },
         argsTemplate: templateProp(
           'Arguments for a new task. Tokens support {{prompt}}, {{promptFile}}, {{model}}, {{sessionId}}, {{workDir}}, {{mode}}. Example: ["--json", "--model", "{{model}}"].'
@@ -170,7 +133,8 @@ export const TOOL_DEFINITIONS = [
         inputMode: {
           type: 'string',
           enum: ['stdin', 'arg', 'file'],
-          description: 'How the prompt is delivered: stdin (default), arg (as {{prompt}}/positional), or file (temp prompt file via {{promptFile}}/positional).',
+          description:
+            'How the prompt is delivered: stdin, arg (as {{prompt}}/positional), or file (temp prompt file via {{promptFile}}/positional). Leave empty to infer from the template: {{promptFile}} -> file, {{prompt}} -> arg, otherwise stdin.',
         },
         modelFlag: {
           type: 'string',
@@ -203,19 +167,17 @@ export const TOOL_DEFINITIONS = [
           description: 'Also set this agent as the defaultAgent.',
         },
       },
-      required: ['id', 'name', 'command'],
+      required: ['id', 'command'],
       additionalProperties: false,
     },
   },
   {
     name: 'remove_custom_agent',
     description:
-      'Remove a registered custom agent from the chosen scope. If defaultAgent points to it, the default is cleared so auto-detection takes over.',
+      'Remove a registered custom agent from the global config. If defaultAgent points to it, the default is cleared so zero-config auto-detection takes over.',
     inputSchema: {
       type: 'object',
       properties: {
-        scope: scopeProp,
-        workDir: workDirProp,
         id: { type: 'string', description: 'Custom agent id to remove.' },
       },
       required: ['id'],
@@ -225,7 +187,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: 'dispatch_task',
     description:
-      'Dispatch a task to a CLI coding agent. Routes to args.agent, otherwise the configured defaultAgent, otherwise the first installed enabled agent. Resolves model/mode/effort from call args over project config over global config. Saves a full log and session record, returns a readable summary plus structured JSON.',
+      'Dispatch a task to a CLI coding agent. Routes to args.agent, otherwise the configured defaultAgent (if unavailable it fails with a structured error listing installed candidates and never silently switches engines), otherwise (zero-config) the first installed agent. Resolves model/mode/effort from call args over per-agent config. Saves a full log and session record, returns a readable summary plus structured JSON.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -238,7 +200,7 @@ export const TOOL_DEFINITIONS = [
         mode: modeProp,
         agent: {
           type: 'string',
-          description: 'Explicit agent id to use (defaults to configured defaultAgent or auto-detection).',
+          description: 'Explicit agent id to use (defaults to configured defaultAgent or zero-config auto-detection).',
         },
         model: {
           type: 'string',
@@ -249,11 +211,11 @@ export const TOOL_DEFINITIONS = [
         extraArgs: extraArgsProp,
         timeoutSeconds: {
           type: 'number',
-          description: 'Timeout in seconds for this run.',
+          description: 'Timeout in seconds for this run (defaults to configured timeoutSeconds).',
         },
         maxResultChars: {
           type: 'number',
-          description: 'Maximum characters of the agent result included in the response (full output stays in the log file).',
+          description: `Maximum characters of the agent result included in the response (full output stays in the log file). Default ${DEFAULT_MAX_RESULT_CHARS}.`,
         },
         appendSystemPrompt: {
           type: 'string',
@@ -295,7 +257,7 @@ export const TOOL_DEFINITIONS = [
         timeoutSeconds: { type: 'number', description: 'Timeout in seconds for this run.' },
         maxResultChars: {
           type: 'number',
-          description: 'Maximum characters of the agent result included in the response.',
+          description: `Maximum characters of the agent result included in the response. Default ${DEFAULT_MAX_RESULT_CHARS}.`,
         },
       },
       required: ['sessionId'],
@@ -330,55 +292,11 @@ function requiredDir(value, field = 'workDir') {
   return resolved;
 }
 
-function optionalDir(value, field = 'workDir') {
-  if (value === undefined || value === null || value === '') return '';
-  return requiredDir(value, field);
-}
-
-function parseScope(value) {
-  if (value === undefined || value === null || value === '') return 'global';
-  if (value === 'global' || value === 'project') return value;
-  throw new Error('"scope" must be either "global" or "project".');
-}
-
 function pickNonEmpty(...values) {
   for (const v of values) {
     if (typeof v === 'string' && v.trim()) return v.trim();
   }
   return '';
-}
-
-function resolveMode(value, fallback) {
-  const v = value === undefined || value === null || value === '' ? fallback : String(value).trim();
-  if (!VALID_MODES.includes(v)) {
-    throw new Error(`Invalid mode "${v}". Must be one of: ${VALID_MODES.join(', ')}.`);
-  }
-  return v;
-}
-
-function resolveEffort(value, fallback) {
-  const v = value === undefined || value === null || value === '' ? fallback || '' : String(value).trim();
-  if (v && !VALID_EFFORTS.includes(v)) {
-    throw new Error(`Invalid effort "${v}". Must be one of: ${VALID_EFFORTS.join(', ')}.`);
-  }
-  return v;
-}
-
-function resolvePositiveNumber(value, fallback, field) {
-  const v = value === undefined || value === null || value === '' ? fallback : value;
-  const n = typeof v === 'string' ? Number(v) : v;
-  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) {
-    throw new Error(`"${field}" must be a positive number.`);
-  }
-  return n;
-}
-
-function validateExtraArgs(value) {
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value) || value.some((a) => typeof a !== 'string')) {
-    throw new Error('"extraArgs" must be an array of strings.');
-  }
-  return [...value];
 }
 
 function resolveWorktree(value, adapter) {
@@ -420,51 +338,31 @@ function loadPrompt(args, workDir) {
   return prompt;
 }
 
-function buildConfigPayload(configs) {
-  const merged = mergeConfigs(configs.global, configs.project);
-  const registry = createAdapterRegistry(merged);
-  const active = resolveActiveAgent(merged, registry);
+function buildStatusPayload(read, { active, agents } = {}) {
+  const config = read.config;
+  const registry = createAdapterRegistry(config);
+  const resolved = active || resolveActiveAgent(config, registry);
   const agentSettings = {};
-  const defaultModels = {};
   for (const adapter of registry.all) {
-    const s = normalizeAgentSettings(merged.agents[adapter.id]);
-    const defaultModel = s.defaultModel || adapter.defaultModel || '';
+    const s = normalizeAgentSettings(config.agents[adapter.id]);
     agentSettings[adapter.id] = {
-      defaultModel,
+      defaultModel: s.defaultModel || adapter.defaultModel || '',
       defaultMode: s.defaultMode || adapter.defaultMode || 'edit',
       effort: s.effort,
       extraArgs: s.extraArgs,
-      enabled: s.enabled,
     };
-    defaultModels[adapter.id] = defaultModel;
   }
   const effective = {
-    defaultAgent: merged.defaultAgent || '',
-    activeAgent: active.agentId || '',
-    activeAgentSource: active.source,
-    configuredDefaultUnavailable: active.configuredUnavailable || '',
-    reconAgent: merged.reconAgent || '',
-    reconModel: merged.reconModel || '',
-    timeoutSeconds: merged.timeoutSeconds,
-    maxResultChars: merged.maxResultChars,
-    availableAgents: registry.all.map((a) => a.id),
-    defaultModels,
+    defaultAgent: config.defaultAgent || '',
+    timeoutSeconds: config.timeoutSeconds,
     agentSettings,
-    customAgents: merged.customAgents || {},
+    customAgents: config.customAgents || {},
+    configuredDefaultUnavailable: resolved.configuredDefaultUnavailable || '',
+    installedAgents: resolved.installedAgents || [],
   };
-  return {
-    dataDir: configs.dataDir,
-    workDir: configs.workDir || '',
-    globalConfigPath: configs.globalPath,
-    projectConfigPath: configs.projectPath,
-    globalConfig: configs.global,
-    globalConfigExists: configs.globalExists,
-    globalConfigError: configs.globalError || '',
-    projectConfig: configs.project,
-    projectConfigExists: configs.projectExists,
-    projectConfigError: configs.projectError || '',
-    effective,
-  };
+  const payload = { configPath: read.filePath, config, effective };
+  if (Array.isArray(agents)) payload.agents = agents;
+  return payload;
 }
 
 function formatSummaryText(summary, label) {
@@ -662,90 +560,47 @@ async function executeAdapterTask({
   return summary;
 }
 
-export function createToolExecutor({ dataDir, version = '0.1.0', name = 'agy-pilot' } = {}) {
+export function createToolExecutor({ dataDir, version = '0.2.0', name = 'agy-pilot' } = {}) {
   const resolvedDataDir = resolveDataDir(dataDir);
   const ctx = { dataDir: resolvedDataDir, version, name };
 
-  async function handleDetectAgents(args) {
+  async function handleGetConfig(args) {
     if (args.includeModels !== undefined && typeof args.includeModels !== 'boolean') {
       throw new Error('"includeModels" must be a boolean.');
     }
-    const workDir = optionalDir(args.workDir, 'workDir');
-    const configs = readConfigs(ctx.dataDir, workDir);
-    const merged = mergeConfigs(configs.global, configs.project);
+    const read = readConfig(ctx.dataDir);
     const { agents, active } = await detectAllAgents({
-      mergedConfig: merged,
+      config: read.config,
       includeModels: args.includeModels === true,
     });
-    const payload = {
-      dataDir: ctx.dataDir,
-      workDir,
-      defaultAgent: merged.defaultAgent || '',
-      activeAgent: active.agentId || '',
-      activeAgentSource: active.source,
-      configuredDefaultUnavailable: active.configuredUnavailable || '',
-      agents,
-    };
-    return { text: jsonText(payload), isError: false };
-  }
-
-  async function handleGetConfig(args) {
-    const workDir = optionalDir(args.workDir, 'workDir');
-    const configs = readConfigs(ctx.dataDir, workDir);
-    return { text: jsonText(buildConfigPayload(configs)), isError: false };
+    return { text: jsonText(buildStatusPayload(read, { active, agents })), isError: false };
   }
 
   async function handleSetConfig(args) {
-    const scope = parseScope(args.scope);
-    const workDir = scope === 'project' ? requiredDir(args.workDir, 'workDir') : optionalDir(args.workDir, 'workDir');
     const params = {
-      scope,
-      workDir,
       defaultAgent: args.defaultAgent,
       agent: args.agent,
       defaultModel: args.defaultModel,
       defaultMode: args.defaultMode,
       effort: args.effort,
       extraArgs: args.extraArgs,
-      enabled: args.enabled,
       timeoutSeconds: args.timeoutSeconds,
-      reconAgent: args.reconAgent,
-      reconModel: args.reconModel,
     };
-    if (!params.agent && AGENT_SETTING_KEYS.some((k) => params[k] !== undefined)) {
-      let targetId =
-        typeof params.defaultAgent === 'string' ? params.defaultAgent.trim() : '';
-      if (!targetId) {
-        const configs = readConfigs(ctx.dataDir, workDir);
-        const merged = mergeConfigs(configs.global, configs.project);
-        targetId = merged.defaultAgent || '';
-        if (!targetId) {
-          const registry = createAdapterRegistry(merged);
-          targetId = resolveActiveAgent(merged, registry).agentId;
-        }
-      }
-      if (targetId) params.agent = targetId;
-    }
     const clean = Object.fromEntries(Object.entries(params).filter(([, v]) => v !== undefined));
     const result = storeSetConfig(ctx.dataDir, clean);
-    const configs = readConfigs(ctx.dataDir, result.workDir || workDir);
+    const read = readConfig(ctx.dataDir);
     return {
       text: jsonText({
         saved: true,
-        scope: result.scope,
         filePath: result.filePath,
-        config: buildConfigPayload(configs),
+        config: buildStatusPayload(read),
       }),
       isError: false,
     };
   }
 
   async function handleRegisterCustomAgent(args) {
-    const scope = parseScope(args.scope);
-    const workDir = scope === 'project' ? requiredDir(args.workDir, 'workDir') : optionalDir(args.workDir, 'workDir');
     const params = {
-      scope,
-      workDir,
       id: args.id,
       name: args.name,
       command: args.command,
@@ -762,30 +617,26 @@ export function createToolExecutor({ dataDir, version = '0.1.0', name = 'agy-pil
     };
     const clean = Object.fromEntries(Object.entries(params).filter(([, v]) => v !== undefined));
     const result = storeRegisterCustomAgent(ctx.dataDir, clean);
-    const configs = readConfigs(ctx.dataDir, result.workDir || workDir);
+    const read = readConfig(ctx.dataDir);
     return {
       text: jsonText({
         registered: true,
-        scope: result.scope,
         filePath: result.filePath,
         agent: result.agent,
-        config: buildConfigPayload(configs),
+        config: buildStatusPayload(read),
       }),
       isError: false,
     };
   }
 
   async function handleRemoveCustomAgent(args) {
-    const scope = parseScope(args.scope);
-    const workDir = scope === 'project' ? requiredDir(args.workDir, 'workDir') : optionalDir(args.workDir, 'workDir');
-    const result = storeRemoveCustomAgent(ctx.dataDir, { scope, workDir, id: args.id });
-    const configs = readConfigs(ctx.dataDir, result.workDir || workDir);
+    const result = storeRemoveCustomAgent(ctx.dataDir, { id: args.id });
+    const read = readConfig(ctx.dataDir);
     return {
       text: jsonText({
         removed: result.removed,
-        scope: result.scope,
         filePath: result.filePath,
-        config: buildConfigPayload(configs),
+        config: buildStatusPayload(read),
       }),
       isError: false,
     };
@@ -794,54 +645,75 @@ export function createToolExecutor({ dataDir, version = '0.1.0', name = 'agy-pil
   async function handleDispatchTask(args) {
     const workDir = requiredDir(args.workDir, 'workDir');
     const prompt = loadPrompt(args, workDir);
-    const configs = readConfigs(ctx.dataDir, workDir);
-    const merged = mergeConfigs(configs.global, configs.project);
-    const registry = createAdapterRegistry(merged);
+    const read = readConfig(ctx.dataDir);
+    const config = read.config;
+    const registry = createAdapterRegistry(config);
 
     const explicitAgent = (optString(args, 'agent') || '').trim();
-    let agentId = explicitAgent;
-    let selectionSource = 'explicit';
-    if (!agentId) {
-      const active = resolveActiveAgent(merged, registry);
-      agentId = active.agentId;
-      selectionSource = active.source;
-      if (!agentId) {
-        const hint = active.configuredUnavailable
-          ? ` Configured default agent "${active.configuredUnavailable}" is not installed.`
-          : '';
+    let agentId;
+    let adapter;
+    let selectionSource;
+    if (explicitAgent) {
+      agentId = explicitAgent;
+      selectionSource = 'explicit';
+      adapter = registry.get(agentId);
+      if (!adapter) {
         throw new Error(
-          `No CLI agent is available.${hint} Run detect_agents to inspect installed agents, or configure one with set_config / register_custom_agent.`
+          `Unknown agent "${agentId}". Available agents: ${registry.all.map((a) => a.id).join(', ')}.`
         );
       }
-    }
-    const adapter = registry.get(agentId);
-    if (!adapter) {
-      throw new Error(
-        `Unknown agent "${agentId}". Available agents: ${registry.all.map((a) => a.id).join(', ')}.`
-      );
-    }
-    if (!findExecutable(adapter.command)) {
-      throw new Error(
-        `Agent "${adapter.id}" (${adapter.name}) is not installed: command "${adapter.command}" was not found in PATH.`
-      );
+      if (!findExecutable(adapter.command)) {
+        throw new Error(
+          `Agent "${adapter.id}" (${adapter.name}) is not installed: command "${adapter.command}" was not found in PATH.`
+        );
+      }
+    } else {
+      const active = resolveActiveAgent(config, registry);
+      if (!active.agentId) {
+        if (active.configuredDefaultUnavailable) {
+          const candidates = active.installedAgents.length
+            ? active.installedAgents.join(', ')
+            : '(none)';
+          const message =
+            `Configured default agent "${active.configuredDefaultUnavailable}" is unavailable: ${active.reason} ` +
+            `Installed candidate agents: ${candidates}. 请通知用户决定，不得静默切换引擎。`;
+          return {
+            text: jsonText({
+              isError: true,
+              error: 'configured_default_unavailable',
+              configuredDefaultUnavailable: active.configuredDefaultUnavailable,
+              reason: active.reason,
+              installedAgents: active.installedAgents,
+              message,
+            }),
+            isError: true,
+          };
+        }
+        throw new Error(
+          'No CLI agent is available. Run get_config to inspect installed agents, or configure one with set_config / register_custom_agent.'
+        );
+      }
+      agentId = active.agentId;
+      adapter = active.adapter;
+      selectionSource = active.source;
     }
 
-    const agentCfg = normalizeAgentSettings(merged.agents[adapter.id]);
-    const mode = resolveMode(optString(args, 'mode'), agentCfg.defaultMode || adapter.defaultMode || 'edit');
+    const agentCfg = normalizeAgentSettings(config.agents[adapter.id]);
+    const mode = normalizeMode(args.mode, {
+      fallback: agentCfg.defaultMode || adapter.defaultMode || 'edit',
+      field: 'mode',
+    });
     const model = pickNonEmpty(optString(args, 'model'), agentCfg.defaultModel, adapter.defaultModel);
-    const effort = resolveEffort(optString(args, 'effort'), agentCfg.effort);
+    const effort = normalizeEffort(args.effort, { fallback: agentCfg.effort, field: 'effort' });
     const worktree = resolveWorktree(args.worktree, adapter);
-    const extraArgs = [...agentCfg.extraArgs, ...validateExtraArgs(args.extraArgs)];
-    const timeoutSeconds = resolvePositiveNumber(
-      args.timeoutSeconds,
-      merged.timeoutSeconds || DEFAULT_TIMEOUT_SECONDS,
-      'timeoutSeconds'
-    );
-    const maxResultChars = resolvePositiveNumber(
-      args.maxResultChars,
-      merged.maxResultChars || DEFAULT_MAX_RESULT_CHARS,
-      'maxResultChars'
-    );
+    const extraArgs = [...agentCfg.extraArgs, ...normalizeExtraArgs(args.extraArgs)];
+    const timeoutSeconds = normalizeTimeoutSeconds(args.timeoutSeconds, {
+      fallback: config.timeoutSeconds || DEFAULT_TIMEOUT_SECONDS,
+    });
+    const maxResultChars = normalizePositiveNumber(args.maxResultChars, {
+      fallback: DEFAULT_MAX_RESULT_CHARS,
+      field: 'maxResultChars',
+    });
     const appendSystemPrompt = optString(args, 'appendSystemPrompt') || '';
 
     const summary = await executeAdapterTask({
@@ -885,9 +757,9 @@ export function createToolExecutor({ dataDir, version = '0.1.0', name = 'agy-pil
         ? requiredDir(args.workDir, 'workDir')
         : requiredDir(previous.workDir, 'session.workDir');
     const prompt = loadPrompt(args, workDir);
-    const configs = readConfigs(ctx.dataDir, workDir);
-    const merged = mergeConfigs(configs.global, configs.project);
-    const registry = createAdapterRegistry(merged);
+    const read = readConfig(ctx.dataDir);
+    const config = read.config;
+    const registry = createAdapterRegistry(config);
     const agentId = previous.agent;
     const adapter = registry.get(agentId);
     if (!adapter) {
@@ -906,24 +778,21 @@ export function createToolExecutor({ dataDir, version = '0.1.0', name = 'agy-pil
       );
     }
 
-    const agentCfg = normalizeAgentSettings(merged.agents[adapter.id]);
-    const mode = resolveMode(
-      optString(args, 'mode'),
-      previous.mode || agentCfg.defaultMode || adapter.defaultMode || 'edit'
-    );
+    const agentCfg = normalizeAgentSettings(config.agents[adapter.id]);
+    const mode = normalizeMode(args.mode, {
+      fallback: previous.mode || agentCfg.defaultMode || adapter.defaultMode || 'edit',
+      field: 'mode',
+    });
     const model = pickNonEmpty(optString(args, 'model'), previous.model, agentCfg.defaultModel, adapter.defaultModel);
-    const effort = resolveEffort(optString(args, 'effort'), agentCfg.effort);
-    const extraArgs = [...agentCfg.extraArgs, ...validateExtraArgs(args.extraArgs)];
-    const timeoutSeconds = resolvePositiveNumber(
-      args.timeoutSeconds,
-      merged.timeoutSeconds || DEFAULT_TIMEOUT_SECONDS,
-      'timeoutSeconds'
-    );
-    const maxResultChars = resolvePositiveNumber(
-      args.maxResultChars,
-      merged.maxResultChars || DEFAULT_MAX_RESULT_CHARS,
-      'maxResultChars'
-    );
+    const effort = normalizeEffort(args.effort, { fallback: agentCfg.effort, field: 'effort' });
+    const extraArgs = [...agentCfg.extraArgs, ...normalizeExtraArgs(args.extraArgs)];
+    const timeoutSeconds = normalizeTimeoutSeconds(args.timeoutSeconds, {
+      fallback: config.timeoutSeconds || DEFAULT_TIMEOUT_SECONDS,
+    });
+    const maxResultChars = normalizePositiveNumber(args.maxResultChars, {
+      fallback: DEFAULT_MAX_RESULT_CHARS,
+      field: 'maxResultChars',
+    });
     if (args.worktree) {
       throw new Error('"worktree" is not supported by resume_task; resume uses the original workspace.');
     }
@@ -950,7 +819,6 @@ export function createToolExecutor({ dataDir, version = '0.1.0', name = 'agy-pil
   }
 
   const handlers = {
-    detect_agents: handleDetectAgents,
     get_config: handleGetConfig,
     set_config: handleSetConfig,
     register_custom_agent: handleRegisterCustomAgent,

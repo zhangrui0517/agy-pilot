@@ -19,11 +19,11 @@ export const BUILTIN_ADAPTERS = [
 export const BUILTIN_IDS = BUILTIN_ADAPTERS.map((a) => a.id);
 export const DETECTION_PRIORITY = ['claude', 'codex', 'opencode', 'gemini', 'qwen', 'aider'];
 
-export function createAdapterRegistry(mergedConfig = {}) {
+export function createAdapterRegistry(config = {}) {
   const builtins = [...BUILTIN_ADAPTERS];
   const customDefs =
-    mergedConfig.customAgents && typeof mergedConfig.customAgents === 'object'
-      ? Object.entries(mergedConfig.customAgents)
+    config.customAgents && typeof config.customAgents === 'object'
+      ? Object.entries(config.customAgents)
       : [];
   const customs = customDefs
     .filter(([id, def]) => def && typeof def === 'object' && !BUILTIN_IDS.includes(id))
@@ -40,55 +40,114 @@ export function createAdapterRegistry(mergedConfig = {}) {
   };
 }
 
-export function isAgentEnabled(mergedConfig, id) {
-  return normalizeAgentSettings(mergedConfig.agents?.[id]).enabled !== false;
+function orderedAgentIds(registry) {
+  const ordered = [];
+  for (const id of DETECTION_PRIORITY) if (registry.has(id)) ordered.push(id);
+  for (const adapter of registry.customs) {
+    if (!ordered.includes(adapter.id)) ordered.push(adapter.id);
+  }
+  for (const adapter of registry.all) {
+    if (!ordered.includes(adapter.id)) ordered.push(adapter.id);
+  }
+  return ordered;
 }
 
 /**
- * Resolve which agent a task should route to: the configured defaultAgent (if it
- * is registered and installed), otherwise the first installed + enabled agent in
- * detection priority order (built-ins first, then custom agents).
+ * Resolve which agent a task should route to.
+ * - Explicit requestedAgent: only that agent (never falls back).
+ * - Configured defaultAgent: only that agent. If it is unknown or not installed,
+ *   returns an unavailable result with `configuredDefaultUnavailable` and
+ *   `installedAgents`; it never silently falls back to another agent.
+ * - Zero configuration (empty defaultAgent): first installed agent in detection
+ *   priority order (built-ins first, then custom agents).
  */
-export function resolveActiveAgent(mergedConfig, registry) {
-  const configured =
-    typeof mergedConfig.defaultAgent === 'string' ? mergedConfig.defaultAgent.trim() : '';
+export function resolveActiveAgent(config, registry, requestedAgent = '') {
+  const cfg = config && typeof config === 'object' ? config : {};
+  const configured = typeof cfg.defaultAgent === 'string' ? cfg.defaultAgent.trim() : '';
+  const requested = typeof requestedAgent === 'string' ? requestedAgent.trim() : '';
+
+  const installedMap = new Map();
+  for (const adapter of registry.all) {
+    installedMap.set(adapter.id, Boolean(findExecutable(adapter.command)));
+  }
+  const installedAgents = orderedAgentIds(registry).filter((id) => installedMap.get(id));
+  const base = { requestedAgent: requested, configured, installedAgents };
+
+  if (requested) {
+    const adapter = registry.get(requested);
+    if (adapter && installedMap.get(requested)) {
+      return {
+        ...base,
+        agentId: requested,
+        adapter,
+        source: 'explicit',
+        configuredDefaultUnavailable: '',
+        reason: '',
+      };
+    }
+    const reason = adapter
+      ? `Agent "${requested}" is not installed: command "${adapter.command}" was not found in PATH.`
+      : `Unknown agent "${requested}". Known agents: ${registry.all.map((a) => a.id).join(', ')}.`;
+    return {
+      ...base,
+      agentId: '',
+      adapter: null,
+      source: 'unavailable',
+      configuredDefaultUnavailable: '',
+      reason,
+    };
+  }
+
   if (configured) {
     const adapter = registry.get(configured);
-    if (adapter && findExecutable(adapter.command)) {
+    if (adapter && installedMap.get(configured)) {
       return {
+        ...base,
         agentId: configured,
+        adapter,
         source: 'configured',
-        configured,
-        configuredUnavailable: '',
+        configuredDefaultUnavailable: '',
+        reason: '',
       };
     }
+    const reason = adapter
+      ? `Configured default agent "${configured}" is not installed: command "${adapter.command}" was not found in PATH.`
+      : `Configured default agent "${configured}" is not registered.`;
+    return {
+      ...base,
+      agentId: '',
+      adapter: null,
+      source: 'unavailable',
+      configuredDefaultUnavailable: configured,
+      reason,
+    };
   }
 
-  const orderedIds = [];
-  for (const id of DETECTION_PRIORITY) if (registry.has(id)) orderedIds.push(id);
-  for (const adapter of registry.customs) orderedIds.push(adapter.id);
-  for (const adapter of registry.all) {
-    if (!orderedIds.includes(adapter.id)) orderedIds.push(adapter.id);
+  for (const id of orderedAgentIds(registry)) {
+    if (!installedMap.get(id)) continue;
+    return {
+      ...base,
+      agentId: id,
+      adapter: registry.get(id),
+      source: 'auto-detected',
+      configuredDefaultUnavailable: '',
+      reason: '',
+    };
   }
-
-  for (const id of orderedIds) {
-    if (!isAgentEnabled(mergedConfig, id)) continue;
-    const adapter = registry.get(id);
-    if (adapter && findExecutable(adapter.command)) {
-      return {
-        agentId: id,
-        source: 'auto-detected',
-        configured,
-        configuredUnavailable: configured || '',
-      };
-    }
-  }
-  return { agentId: '', source: 'none', configured, configuredUnavailable: configured || '' };
+  return {
+    ...base,
+    agentId: '',
+    adapter: null,
+    source: 'none',
+    configuredDefaultUnavailable: '',
+    reason: 'No installed CLI agent was found.',
+  };
 }
 
-export async function probeAdapter(adapter, mergedConfig, { includeModels = false } = {}) {
+export async function probeAdapter(adapter, config, { includeModels = false } = {}) {
+  const cfg = config && typeof config === 'object' ? config : {};
   const executablePath = findExecutable(adapter.command);
-  const settings = normalizeAgentSettings(mergedConfig.agents?.[adapter.id]);
+  const settings = normalizeAgentSettings(cfg.agents?.[adapter.id]);
   const info = {
     id: adapter.id,
     name: adapter.name,
@@ -98,8 +157,7 @@ export async function probeAdapter(adapter, mergedConfig, { includeModels = fals
     installed: Boolean(executablePath),
     path: executablePath || '',
     version: '',
-    enabled: settings.enabled !== false,
-    isDefault: mergedConfig.defaultAgent === adapter.id,
+    isDefault: cfg.defaultAgent === adapter.id,
     defaultModel: settings.defaultModel || adapter.defaultModel || '',
     defaultMode: settings.defaultMode || adapter.defaultMode || 'edit',
     defaultEffort: settings.effort || '',
@@ -135,12 +193,12 @@ export async function probeAdapter(adapter, mergedConfig, { includeModels = fals
   return info;
 }
 
-export async function detectAllAgents({ mergedConfig, includeModels = false }) {
-  const registry = createAdapterRegistry(mergedConfig);
+export async function detectAllAgents({ config = {}, includeModels = false } = {}) {
+  const registry = createAdapterRegistry(config);
   const agents = [];
   for (const adapter of registry.all) {
-    agents.push(await probeAdapter(adapter, mergedConfig, { includeModels }));
+    agents.push(await probeAdapter(adapter, config, { includeModels }));
   }
-  const active = resolveActiveAgent(mergedConfig, registry);
+  const active = resolveActiveAgent(config, registry);
   return { registry, agents, active };
 }

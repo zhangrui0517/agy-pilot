@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { atomicWriteJson, readJsonFile } from './exec-utils.mjs';
@@ -9,7 +8,7 @@ export const BUILTIN_AGENT_IDS = ['claude', 'codex', 'opencode', 'gemini', 'qwen
 export const CUSTOM_AGENT_ID_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
 export const VALID_INPUT_MODES = ['stdin', 'arg', 'file'];
 export const VALID_OUTPUT_FORMATS = ['text', 'json', 'jsonl'];
-export const DEFAULT_TIMEOUT_SECONDS = 900;
+export const DEFAULT_TIMEOUT_SECONDS = 600;
 export const DEFAULT_MAX_RESULT_CHARS = 12000;
 
 export function resolveDataDir(explicit) {
@@ -26,170 +25,126 @@ export function globalConfigPath(dataDir) {
   return path.join(resolveDataDir(dataDir), 'config.json');
 }
 
-export function projectConfigPath(workDir) {
-  return path.join(path.resolve(workDir), '.agents', 'agy-pilot.json');
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-export function normalizeConfig(raw) {
-  const cfg = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  const out = { ...cfg };
-  out.agents =
-    cfg.agents && typeof cfg.agents === 'object' && !Array.isArray(cfg.agents)
-      ? { ...cfg.agents }
-      : {};
-  out.customAgents =
-    cfg.customAgents && typeof cfg.customAgents === 'object' && !Array.isArray(cfg.customAgents)
-      ? { ...cfg.customAgents }
-      : {};
-  return out;
-}
-
-export function normalizeAgentSettings(raw) {
-  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  return {
-    defaultModel: typeof src.defaultModel === 'string' ? src.defaultModel : '',
-    defaultMode:
-      typeof src.defaultMode === 'string' && VALID_MODES.includes(src.defaultMode)
-        ? src.defaultMode
-        : '',
-    effort:
-      typeof src.effort === 'string' && VALID_EFFORTS.includes(src.effort) ? src.effort : '',
-    extraArgs: Array.isArray(src.extraArgs) ? src.extraArgs.filter((a) => typeof a === 'string') : [],
-    enabled: src.enabled !== false,
-  };
-}
-
-function readScope(filePath) {
-  const res = readJsonFile(filePath);
-  return {
-    exists: res.exists,
-    config: res.exists ? normalizeConfig(res.data || {}) : null,
-    error: res.error || '',
-  };
-}
-
-export function readConfigs(dataDir, workDir) {
-  const resolvedDataDir = resolveDataDir(dataDir);
-  const globalPath = path.join(resolvedDataDir, 'config.json');
-  const resolvedWorkDir = typeof workDir === 'string' && workDir.trim() ? path.resolve(workDir) : '';
-  const projectPath = resolvedWorkDir ? projectConfigPath(resolvedWorkDir) : '';
-  const globalScope = readScope(globalPath);
-  const projectScope = resolvedWorkDir
-    ? readScope(projectPath)
-    : { exists: false, config: null, error: '' };
-  return {
-    dataDir: resolvedDataDir,
-    workDir: resolvedWorkDir,
-    globalPath,
-    projectPath,
-    global: globalScope.config || {},
-    globalExists: globalScope.exists,
-    globalError: globalScope.error,
-    project: projectScope.config || {},
-    projectExists: projectScope.exists,
-    projectError: projectScope.error,
-  };
-}
-
-function pickString(...values) {
-  for (const v of values) {
-    if (typeof v === 'string' && v.trim()) return v.trim();
+export function normalizeMode(value, { fallback = 'edit', field = 'mode', allowEmpty = false } = {}) {
+  let v;
+  if (value === undefined || value === null || value === '') {
+    v = fallback;
+  } else {
+    if (typeof value !== 'string') throw new Error(`"${field}" must be a string.`);
+    v = value.trim();
   }
-  return '';
-}
-
-function pickPositiveNumber(fallback, ...values) {
-  for (const v of values) {
-    if (typeof v === 'number' && Number.isFinite(v) && v > 0) return v;
-  }
-  return fallback;
-}
-
-export function mergeAgentSettings(base, override) {
-  const b = normalizeAgentSettings(base);
-  const o = override && typeof override === 'object' && !Array.isArray(override) ? override : {};
-  const out = { ...b, extraArgs: [...b.extraArgs] };
-  if (typeof o.defaultModel === 'string' && o.defaultModel.trim()) out.defaultModel = o.defaultModel.trim();
-  if (typeof o.defaultMode === 'string' && VALID_MODES.includes(o.defaultMode)) out.defaultMode = o.defaultMode;
-  if (typeof o.effort === 'string' && VALID_EFFORTS.includes(o.effort)) out.effort = o.effort;
-  if (Array.isArray(o.extraArgs)) out.extraArgs = o.extraArgs.filter((a) => typeof a === 'string');
-  if (typeof o.enabled === 'boolean') out.enabled = o.enabled;
-  return out;
-}
-
-/**
- * Merge global and project configs. Project values override global values; empty
- * project scalars are treated as "not set" (so they fall through to global).
- */
-export function mergeConfigs(globalCfg, projectCfg) {
-  const g = normalizeConfig(globalCfg);
-  const p = normalizeConfig(projectCfg);
-  const merged = {
-    version: 1,
-    defaultAgent: pickString(p.defaultAgent, g.defaultAgent),
-    reconAgent: pickString(p.reconAgent, g.reconAgent),
-    reconModel: pickString(p.reconModel, g.reconModel),
-    timeoutSeconds: pickPositiveNumber(
-      DEFAULT_TIMEOUT_SECONDS,
-      p.timeoutSeconds,
-      g.timeoutSeconds
-    ),
-    maxResultChars: pickPositiveNumber(
-      DEFAULT_MAX_RESULT_CHARS,
-      p.maxResultChars,
-      g.maxResultChars
-    ),
-    agents: {},
-    customAgents: { ...g.customAgents, ...p.customAgents },
-  };
-  const ids = new Set([...Object.keys(g.agents), ...Object.keys(p.agents)]);
-  for (const id of ids) {
-    merged.agents[id] = mergeAgentSettings(g.agents[id], p.agents[id]);
-  }
-  return merged;
-}
-
-function normalizeScope(scope) {
-  const v = scope === undefined || scope === null || scope === '' ? 'global' : scope;
-  if (v !== 'global' && v !== 'project') {
-    throw new Error('scope must be either "global" or "project".');
+  if (v === '' && allowEmpty) return '';
+  if (!VALID_MODES.includes(v)) {
+    throw new Error(`Invalid ${field} "${v}". Must be one of: ${VALID_MODES.join(', ')}.`);
   }
   return v;
 }
 
-function normalizeWorkDirParam(workDir, scope) {
-  const w = typeof workDir === 'string' ? workDir.trim() : '';
-  if (scope === 'project') {
-    if (!w) throw new Error('workDir is required when scope is "project".');
-    const resolved = path.resolve(w);
-    let stat;
-    try {
-      stat = fs.statSync(resolved);
-    } catch {
-      throw new Error(`workDir does not exist: ${resolved}`);
-    }
-    if (!stat.isDirectory()) throw new Error(`workDir is not a directory: ${resolved}`);
-    return resolved;
+export function normalizeEffort(value, { fallback = '', field = 'effort' } = {}) {
+  let v;
+  if (value === undefined || value === null || value === '') {
+    v = fallback || '';
+  } else {
+    if (typeof value !== 'string') throw new Error(`"${field}" must be a string.`);
+    v = value.trim();
   }
-  return w ? path.resolve(w) : '';
+  if (v && !VALID_EFFORTS.includes(v)) {
+    throw new Error(`Invalid ${field} "${v}". Must be one of: ${VALID_EFFORTS.join(', ')}.`);
+  }
+  return v || '';
 }
 
-function targetPath(scope, dataDir, workDir) {
-  if (scope === 'project') return projectConfigPath(workDir);
-  return path.join(resolveDataDir(dataDir), 'config.json');
+export function normalizeExtraArgs(value, { fallback = [] } = {}) {
+  if (value === undefined || value === null) return [...fallback];
+  if (!Array.isArray(value) || value.some((a) => typeof a !== 'string')) {
+    throw new Error('"extraArgs" must be an array of strings.');
+  }
+  return [...value];
 }
 
-function expectString(value, field) {
+export function normalizePositiveNumber(value, { fallback, field, max = Infinity } = {}) {
+  if (value === undefined || value === null || value === '') {
+    if (fallback === undefined) throw new Error(`"${field}" must be a positive number.`);
+    return fallback;
+  }
+  const n = typeof value === 'string' ? Number(value) : value;
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0 || n > max) {
+    const limit = Number.isFinite(max) ? ` (<= ${max})` : '';
+    throw new Error(`"${field}" must be a positive number${limit}.`);
+  }
+  return n;
+}
+
+export function normalizeTimeoutSeconds(value, { fallback = DEFAULT_TIMEOUT_SECONDS } = {}) {
+  return normalizePositiveNumber(value, { fallback, field: 'timeoutSeconds', max: 86400 });
+}
+
+function expectNonEmptyString(value, field) {
   if (typeof value !== 'string' || !value.trim()) {
     throw new Error(`"${field}" must be a non-empty string.`);
   }
   return value.trim();
 }
 
-function expectStringArrayOrString(value, field) {
+function expectTrimmedString(value, field) {
+  if (typeof value !== 'string') throw new Error(`"${field}" must be a string.`);
+  return value.trim();
+}
+
+export function normalizeTemplateValue(value, field) {
   if (typeof value === 'string') return value;
   if (Array.isArray(value) && value.every((v) => typeof v === 'string')) return [...value];
   throw new Error(`"${field}" must be a string or an array of strings.`);
+}
+
+export function normalizeInputMode(value) {
+  if (typeof value !== 'string') throw new Error('"inputMode" must be a string.');
+  const v = value.trim();
+  if (v && !VALID_INPUT_MODES.includes(v)) {
+    throw new Error(`Invalid inputMode "${v}". Must be one of: ${VALID_INPUT_MODES.join(', ')}.`);
+  }
+  return v;
+}
+
+export function normalizeOutputFormat(value) {
+  if (typeof value !== 'string') throw new Error('"outputFormat" must be a string.');
+  const v = value.trim();
+  if (!VALID_OUTPUT_FORMATS.includes(v)) {
+    throw new Error(`Invalid outputFormat "${v}". Must be one of: ${VALID_OUTPUT_FORMATS.join(', ')}.`);
+  }
+  return v;
+}
+
+export function normalizeEnv(value) {
+  if (!isPlainObject(value)) {
+    throw new Error('"env" must be an object mapping environment variable names to strings.');
+  }
+  const env = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (typeof v !== 'string') throw new Error(`"env.${k}" must be a string.`);
+    env[k] = v;
+  }
+  return env;
+}
+
+function lenientTemplate(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.filter((v) => typeof v === 'string');
+  return '';
+}
+
+function lenientEnv(value) {
+  const env = {};
+  if (isPlainObject(value)) {
+    for (const [k, v] of Object.entries(value)) {
+      if (typeof v === 'string') env[k] = v;
+    }
+  }
+  return env;
 }
 
 function isNonEmptyTemplate(template) {
@@ -198,20 +153,104 @@ function isNonEmptyTemplate(template) {
   return false;
 }
 
-function knownAgentIds(configs) {
-  return new Set([
-    ...BUILTIN_AGENT_IDS,
-    ...Object.keys(configs.global.customAgents || {}),
-    ...Object.keys(configs.project.customAgents || {}),
-  ]);
+export function normalizeCustomDefinition(raw) {
+  const def = isPlainObject(raw) ? raw : {};
+  const id = typeof def.id === 'string' ? def.id.trim() : '';
+  const rawName = typeof def.name === 'string' ? def.name.trim() : '';
+  const resumeArgsTemplate = lenientTemplate(def.resumeArgsTemplate);
+  return {
+    id,
+    name: rawName || id,
+    command: typeof def.command === 'string' ? def.command.trim() : '',
+    argsTemplate: lenientTemplate(def.argsTemplate),
+    resumeArgsTemplate,
+    inputMode:
+      typeof def.inputMode === 'string' && VALID_INPUT_MODES.includes(def.inputMode.trim())
+        ? def.inputMode.trim()
+        : '',
+    modelFlag: typeof def.modelFlag === 'string' ? def.modelFlag.trim() : '',
+    outputFormat: VALID_OUTPUT_FORMATS.includes(def.outputFormat) ? def.outputFormat : 'text',
+    resultField: typeof def.resultField === 'string' ? def.resultField.trim() : '',
+    sessionIdField: typeof def.sessionIdField === 'string' ? def.sessionIdField.trim() : '',
+    env: lenientEnv(def.env),
+    defaultModel: typeof def.defaultModel === 'string' ? def.defaultModel.trim() : '',
+    supportsSessionResume: isNonEmptyTemplate(resumeArgsTemplate),
+  };
+}
+
+export function normalizeAgentSettings(raw) {
+  const src = isPlainObject(raw) ? raw : {};
+  return {
+    defaultModel: typeof src.defaultModel === 'string' ? src.defaultModel.trim() : '',
+    defaultMode:
+      typeof src.defaultMode === 'string' && VALID_MODES.includes(src.defaultMode)
+        ? src.defaultMode
+        : '',
+    effort:
+      typeof src.effort === 'string' && VALID_EFFORTS.includes(src.effort) ? src.effort : '',
+    extraArgs: Array.isArray(src.extraArgs) ? src.extraArgs.filter((a) => typeof a === 'string') : [],
+  };
+}
+
+/**
+ * Normalize a persisted global config. Unknown and deprecated fields (for
+ * example legacy recon fields, per-agent enabled flags or maxResultChars) are
+ * silently ignored.
+ */
+export function normalizeConfig(raw) {
+  const cfg = isPlainObject(raw) ? raw : {};
+  const out = {
+    defaultAgent: '',
+    timeoutSeconds: DEFAULT_TIMEOUT_SECONDS,
+    agents: {},
+    customAgents: {},
+  };
+  if (typeof cfg.defaultAgent === 'string' && cfg.defaultAgent.trim()) {
+    out.defaultAgent = cfg.defaultAgent.trim();
+  }
+  if (
+    typeof cfg.timeoutSeconds === 'number' &&
+    Number.isFinite(cfg.timeoutSeconds) &&
+    cfg.timeoutSeconds > 0
+  ) {
+    out.timeoutSeconds = cfg.timeoutSeconds;
+  }
+  if (isPlainObject(cfg.agents)) {
+    for (const [id, settings] of Object.entries(cfg.agents)) {
+      if (!isPlainObject(settings)) continue;
+      out.agents[id] = normalizeAgentSettings(settings);
+    }
+  }
+  if (isPlainObject(cfg.customAgents)) {
+    for (const [id, def] of Object.entries(cfg.customAgents)) {
+      if (!isPlainObject(def)) continue;
+      out.customAgents[id] = normalizeCustomDefinition({ ...def, id: def.id || id });
+    }
+  }
+  return out;
+}
+
+export function readConfig(dataDir) {
+  const resolvedDataDir = resolveDataDir(dataDir);
+  const filePath = path.join(resolvedDataDir, 'config.json');
+  const res = readJsonFile(filePath);
+  return {
+    dataDir: resolvedDataDir,
+    filePath,
+    exists: res.exists,
+    config: res.exists ? normalizeConfig(res.data || {}) : normalizeConfig({}),
+    error: res.error || '',
+  };
+}
+
+function knownAgentIds(config) {
+  return new Set([...BUILTIN_AGENT_IDS, ...Object.keys(config.customAgents || {})]);
 }
 
 export function setConfig(dataDir, params = {}) {
-  const scope = normalizeScope(params.scope);
-  const workDir = normalizeWorkDirParam(params.workDir, scope);
-  const configs = readConfigs(dataDir, workDir);
-  const target = scope === 'global' ? normalizeConfig(configs.global) : normalizeConfig(configs.project);
-  const known = knownAgentIds(configs);
+  const read = readConfig(dataDir);
+  const target = read.config;
+  const known = knownAgentIds(target);
   let changed = false;
 
   if (params.defaultAgent !== undefined) {
@@ -220,42 +259,16 @@ export function setConfig(dataDir, params = {}) {
     if (v && !known.has(v)) {
       throw new Error(`Unknown agent "${v}" for defaultAgent. Known agents: ${[...known].join(', ')}.`);
     }
-    if (v) target.defaultAgent = v;
-    else delete target.defaultAgent;
-    changed = true;
-  }
-
-  if (params.reconAgent !== undefined) {
-    if (typeof params.reconAgent !== 'string') {
-      throw new Error('"reconAgent" must be a string.');
-    }
-    const v = params.reconAgent.trim();
-    if (v && !known.has(v)) {
-      throw new Error(`Unknown agent "${v}" for reconAgent. Known agents: ${[...known].join(', ')}.`);
-    }
-    if (v) target.reconAgent = v;
-    else delete target.reconAgent;
-    changed = true;
-  }
-
-  if (params.reconModel !== undefined) {
-    if (typeof params.reconModel !== 'string') throw new Error('"reconModel" must be a string.');
-    const v = params.reconModel.trim();
-    if (v) target.reconModel = v;
-    else delete target.reconModel;
+    target.defaultAgent = v;
     changed = true;
   }
 
   if (params.timeoutSeconds !== undefined) {
-    const n = typeof params.timeoutSeconds === 'string' ? Number(params.timeoutSeconds) : params.timeoutSeconds;
-    if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0 || n > 86400) {
-      throw new Error('"timeoutSeconds" must be a positive number (<= 86400).');
-    }
-    target.timeoutSeconds = n;
+    target.timeoutSeconds = normalizeTimeoutSeconds(params.timeoutSeconds);
     changed = true;
   }
 
-  const agentFieldKeys = ['defaultModel', 'defaultMode', 'effort', 'extraArgs', 'enabled'];
+  const agentFieldKeys = ['defaultModel', 'defaultMode', 'effort', 'extraArgs'];
   const providedAgentFields = agentFieldKeys.filter((k) => params[k] !== undefined);
   if (providedAgentFields.length || params.agent !== undefined) {
     if (params.agent !== undefined && typeof params.agent !== 'string') {
@@ -266,18 +279,16 @@ export function setConfig(dataDir, params = {}) {
       agentId = params.defaultAgent.trim();
     }
     if (!agentId) {
-      const merged = mergeConfigs(configs.global, configs.project);
-      agentId = merged.defaultAgent || '';
-    }
-    if (!agentId) {
-      throw new Error('No "agent" specified and no defaultAgent configured. Pass "agent" explicitly.');
+      throw new Error(
+        'No "agent" specified and no "defaultAgent" passed in this call. Pass "agent" explicitly to set agent-level fields.'
+      );
     }
     if (!known.has(agentId)) {
       throw new Error(`Unknown agent "${agentId}". Known agents: ${[...known].join(', ')}.`);
     }
     if (!providedAgentFields.length) {
       throw new Error(
-        'No agent settings provided. Pass at least one of defaultModel, defaultMode, effort, extraArgs, enabled.'
+        'No agent settings provided. Pass at least one of defaultModel, defaultMode, effort, extraArgs.'
       );
     }
     const current = normalizeAgentSettings(target.agents[agentId]);
@@ -286,30 +297,17 @@ export function setConfig(dataDir, params = {}) {
       current.defaultModel = params.defaultModel.trim();
     }
     if (params.defaultMode !== undefined) {
-      if (typeof params.defaultMode !== 'string') throw new Error('"defaultMode" must be a string.');
-      const v = params.defaultMode.trim();
-      if (v && !VALID_MODES.includes(v)) {
-        throw new Error(`Invalid defaultMode "${v}". Must be one of: ${VALID_MODES.join(', ')}.`);
-      }
-      current.defaultMode = v;
+      current.defaultMode = normalizeMode(params.defaultMode, {
+        fallback: '',
+        allowEmpty: true,
+        field: 'defaultMode',
+      });
     }
     if (params.effort !== undefined) {
-      if (typeof params.effort !== 'string') throw new Error('"effort" must be a string.');
-      const v = params.effort.trim();
-      if (v && !VALID_EFFORTS.includes(v)) {
-        throw new Error(`Invalid effort "${v}". Must be one of: ${VALID_EFFORTS.join(', ')}.`);
-      }
-      current.effort = v;
+      current.effort = normalizeEffort(params.effort, { fallback: '', field: 'effort' });
     }
     if (params.extraArgs !== undefined) {
-      if (!Array.isArray(params.extraArgs) || params.extraArgs.some((a) => typeof a !== 'string')) {
-        throw new Error('"extraArgs" must be an array of strings.');
-      }
-      current.extraArgs = [...params.extraArgs];
-    }
-    if (params.enabled !== undefined) {
-      if (typeof params.enabled !== 'boolean') throw new Error('"enabled" must be a boolean.');
-      current.enabled = params.enabled;
+      current.extraArgs = normalizeExtraArgs(params.extraArgs);
     }
     target.agents[agentId] = current;
     changed = true;
@@ -317,19 +315,15 @@ export function setConfig(dataDir, params = {}) {
 
   if (!changed) throw new Error('No configuration fields were provided to update.');
 
-  const filePath = targetPath(scope, dataDir, workDir);
-  atomicWriteJson(filePath, target);
-  const latest = readConfigs(dataDir, workDir);
-  return { scope, workDir, filePath, config: target, ...latest };
+  atomicWriteJson(read.filePath, target);
+  return { filePath: read.filePath, config: target };
 }
 
 export function registerCustomAgent(dataDir, params = {}) {
-  const scope = normalizeScope(params.scope);
-  const workDir = normalizeWorkDirParam(params.workDir, scope);
-  const configs = readConfigs(dataDir, workDir);
-  const target = scope === 'global' ? normalizeConfig(configs.global) : normalizeConfig(configs.project);
+  const read = readConfig(dataDir);
+  const target = read.config;
 
-  const id = expectString(params.id, 'id').trim();
+  const id = expectNonEmptyString(params.id, 'id');
   if (!CUSTOM_AGENT_ID_PATTERN.test(id)) {
     throw new Error(
       `Invalid custom agent id "${id}". Use 1-32 characters: letters, digits, "_" or "-", starting with a letter.`
@@ -339,128 +333,65 @@ export function registerCustomAgent(dataDir, params = {}) {
     throw new Error(`"${id}" is a built-in agent id and cannot be overridden. Choose another id.`);
   }
 
-  const existing =
-    target.customAgents[id] && typeof target.customAgents[id] === 'object'
-      ? target.customAgents[id]
-      : {};
-  const def = { ...existing, id };
-
-  const name =
-    params.name !== undefined
-      ? expectString(params.name, 'name')
-      : typeof existing.name === 'string'
-        ? existing.name
-        : '';
-  if (!name) throw new Error('"name" is required.');
+  const existing = target.customAgents[id] || {};
+  let name;
+  if (params.name !== undefined) {
+    if (typeof params.name !== 'string') throw new Error('"name" must be a string.');
+    name = params.name.trim();
+  } else {
+    name = typeof existing.name === 'string' ? existing.name.trim() : '';
+  }
   const command =
     params.command !== undefined
-      ? expectString(params.command, 'command')
+      ? expectNonEmptyString(params.command, 'command')
       : typeof existing.command === 'string'
-        ? existing.command
+        ? existing.command.trim()
         : '';
   if (!command) throw new Error('"command" is required.');
-  def.name = name;
-  def.command = command;
 
+  const def = { ...existing, id, name: name || id, command };
   if (params.argsTemplate !== undefined) {
-    def.argsTemplate = expectStringArrayOrString(params.argsTemplate, 'argsTemplate');
-  } else if (def.argsTemplate === undefined) {
-    def.argsTemplate = '';
+    def.argsTemplate = normalizeTemplateValue(params.argsTemplate, 'argsTemplate');
   }
   if (params.resumeArgsTemplate !== undefined) {
-    def.resumeArgsTemplate = expectStringArrayOrString(params.resumeArgsTemplate, 'resumeArgsTemplate');
-  } else if (def.resumeArgsTemplate === undefined) {
-    def.resumeArgsTemplate = '';
+    def.resumeArgsTemplate = normalizeTemplateValue(params.resumeArgsTemplate, 'resumeArgsTemplate');
   }
-  if (params.inputMode !== undefined) {
-    if (typeof params.inputMode !== 'string') throw new Error('"inputMode" must be a string.');
-    const v = params.inputMode.trim();
-    if (v && !VALID_INPUT_MODES.includes(v)) {
-      throw new Error(`Invalid inputMode "${v}". Must be one of: ${VALID_INPUT_MODES.join(', ')}.`);
-    }
-    def.inputMode = v;
-  } else if (def.inputMode === undefined) {
-    def.inputMode = '';
-  }
-  if (params.modelFlag !== undefined) {
-    if (typeof params.modelFlag !== 'string') throw new Error('"modelFlag" must be a string.');
-    def.modelFlag = params.modelFlag.trim();
-  } else if (def.modelFlag === undefined) {
-    def.modelFlag = '';
-  }
+  if (params.inputMode !== undefined) def.inputMode = normalizeInputMode(params.inputMode);
+  if (params.modelFlag !== undefined) def.modelFlag = expectTrimmedString(params.modelFlag, 'modelFlag');
   if (params.outputFormat !== undefined) {
-    if (typeof params.outputFormat !== 'string') throw new Error('"outputFormat" must be a string.');
-    const v = params.outputFormat.trim();
-    if (!VALID_OUTPUT_FORMATS.includes(v)) {
-      throw new Error(`Invalid outputFormat "${v}". Must be one of: ${VALID_OUTPUT_FORMATS.join(', ')}.`);
-    }
-    def.outputFormat = v;
-  } else if (!def.outputFormat) {
-    def.outputFormat = 'text';
+    def.outputFormat = normalizeOutputFormat(params.outputFormat);
   }
   if (params.resultField !== undefined) {
-    if (typeof params.resultField !== 'string') throw new Error('"resultField" must be a string.');
-    def.resultField = params.resultField.trim();
-  } else if (def.resultField === undefined) {
-    def.resultField = '';
+    def.resultField = expectTrimmedString(params.resultField, 'resultField');
   }
   if (params.sessionIdField !== undefined) {
-    if (typeof params.sessionIdField !== 'string') throw new Error('"sessionIdField" must be a string.');
-    def.sessionIdField = params.sessionIdField.trim();
-  } else if (def.sessionIdField === undefined) {
-    def.sessionIdField = '';
+    def.sessionIdField = expectTrimmedString(params.sessionIdField, 'sessionIdField');
   }
-  if (params.env !== undefined) {
-    if (!params.env || typeof params.env !== 'object' || Array.isArray(params.env)) {
-      throw new Error('"env" must be an object mapping environment variable names to strings.');
-    }
-    const env = {};
-    for (const [k, v] of Object.entries(params.env)) {
-      if (typeof v !== 'string') throw new Error(`"env.${k}" must be a string.`);
-      env[k] = v;
-    }
-    def.env = env;
-  } else if (def.env === undefined || typeof def.env !== 'object' || Array.isArray(def.env)) {
-    def.env = {};
-  }
+  if (params.env !== undefined) def.env = normalizeEnv(params.env);
   if (params.defaultModel !== undefined) {
-    if (typeof params.defaultModel !== 'string') throw new Error('"defaultModel" must be a string.');
-    def.defaultModel = params.defaultModel.trim();
-  } else if (def.defaultModel === undefined) {
-    def.defaultModel = '';
+    def.defaultModel = expectTrimmedString(params.defaultModel, 'defaultModel');
   }
   if (params.setAsDefault !== undefined && typeof params.setAsDefault !== 'boolean') {
     throw new Error('"setAsDefault" must be a boolean.');
   }
-  def.supportsSessionResume = isNonEmptyTemplate(def.resumeArgsTemplate);
 
-  target.customAgents[id] = def;
+  const normalized = normalizeCustomDefinition(def);
+  target.customAgents[id] = normalized;
   if (params.setAsDefault === true) target.defaultAgent = id;
 
-  const filePath = targetPath(scope, dataDir, workDir);
-  atomicWriteJson(filePath, target);
-  const latest = readConfigs(dataDir, workDir);
-  return { scope, workDir, filePath, agent: def, config: target, ...latest };
+  atomicWriteJson(read.filePath, target);
+  return { filePath: read.filePath, agent: normalized, config: target };
 }
 
 export function removeCustomAgent(dataDir, params = {}) {
-  const scope = normalizeScope(params.scope);
-  const workDir = normalizeWorkDirParam(params.workDir, scope);
-  const configs = readConfigs(dataDir, workDir);
-  const target = scope === 'global' ? normalizeConfig(configs.global) : normalizeConfig(configs.project);
-  const id = expectString(params.id, 'id').trim();
+  const read = readConfig(dataDir);
+  const target = read.config;
+  const id = expectNonEmptyString(params.id, 'id');
   if (!target.customAgents[id]) {
-    throw new Error(`Custom agent "${id}" was not found in ${scope} config.`);
+    throw new Error(`Custom agent "${id}" was not found in config.`);
   }
   delete target.customAgents[id];
-  if (target.defaultAgent === id) delete target.defaultAgent;
-  const filePath = targetPath(scope, dataDir, workDir);
-  atomicWriteJson(filePath, target);
-  const latest = readConfigs(dataDir, workDir);
-  return { scope, workDir, removed: id, filePath, config: target, ...latest };
-}
-
-export function mergeForDataDir(dataDir, workDir) {
-  const configs = readConfigs(dataDir, workDir);
-  return { ...configs, merged: mergeConfigs(configs.global, configs.project) };
+  if (target.defaultAgent === id) target.defaultAgent = '';
+  atomicWriteJson(read.filePath, target);
+  return { filePath: read.filePath, removed: id, config: target };
 }

@@ -1,6 +1,6 @@
 # 派单简报模板与压缩回传契约
 
-为减少歧义返工并压低总控上下文消耗，每次通过 `dispatch_task` 派发任务时按任务类型选用下方模板，写入临时 UTF-8 文件（如 Windows `%TEMP%\agy-pilot-brief-<slug>.md` 或 POSIX `/tmp/agy-pilot-brief-<slug>.md`），再以 `promptFile` 传入；短任务可直接使用 `prompt` 参数。
+为减少歧义返工并压低总控上下文消耗，每次通过 `dispatch_task` 派发任务时按任务类型选用下方模板，写入临时 UTF-8 文件（如 Windows `%TEMP%\agy-pilot-brief-<slug>.md` 或 POSIX `/tmp/agy-pilot-brief-<slug>.md`），再以 `promptFile` 传入；短任务可直接使用 `prompt` 参数（不得因任务小而省略派单或简化必要要素）。
 
 > 若当前引擎支持 `readonly` 模式，只读侦察可直接用 `mode: "readonly"`（Claude 映射为 `plan`，Codex 为 `-s read-only`，Gemini 为 `--approval-mode plan`，Aider 为 `--chat-mode ask --dry-run`，OpenCode / Qwen / 自定义 CLI 会自动追加只读约束提示）。以下模板 A 中的“禁止修改”声明依然要写在简报里，形成双重保险。
 
@@ -29,7 +29,7 @@
   1. **结论摘要**（逐条回答上述问题）
   2. **关键位置索引**（`文件路径:行号` + 一句话作用）
   3. **改动建议与风险点**（按优先级列出）
-- 这是总控派发的执行任务：不要再调度其他智能体或调用本插件的 MCP 工具。
+- 这是总控派发的执行任务（你的环境可能带有 `AGY_PILOT_WORKER=1`）：不要再调度其他智能体或调用本插件的 MCP 工具。
 ```
 
 ---
@@ -69,22 +69,23 @@
 - **风险与未覆盖项**：若有请列出，无则写“无”
 
 ## 7. 防递归
-这是总控派发的执行任务：只完成本简报范围，不要再调度其他智能体或调用本插件的 MCP 工具。
+这是总控派发的执行任务（你的环境可能带有 `AGY_PILOT_WORKER=1`）：只完成本简报范围，不要再调度其他智能体或调用本插件的 MCP 工具。
 ```
 
 ---
 
 ## 填写要点
 
+- **全量派单不省略**：无论任务多小（1 行改动、单个文件、单条排查命令），都必须走 `dispatch_task` 派单；不存在“任务太小由总控直接处理”或“总控自行收口”的情形。唯一可省的是为极小任务使用 `prompt` 直传短文本，但仍须包含目标、范围、约束与验证要求。
 - **只传指针不贴源码**：引用 `文件路径:行号`、函数/类名、设计文档路径，不要把大段实现贴进简报。
-- **显式透传规范**：把仓库 `AGENTS.md` / `CLAUDE.md` 等规范路径写进第 3 节；规范优先级高于执行端自身习惯。
+- **显式透传规范**：把仓库 `AGENTS.md` / `CLAUDE.md` 等规范路径写进第 3 节；项目规范仅约束产出标准，不覆盖全局委派路由，执行端必须严格遵守。
 - **禁止写“再派发/再拆分”**：需要拆分子任务时由总控拆分后分别调用 `dispatch_task`。
 - **自验命令必须可执行**：写明真实命令（如 `node --test tests/*.test.mjs`、`npm run lint`），并要求附上退出码与关键输出摘要。
 - **模型与权限由总控控制**：简报不写 CLI 参数；通过 `dispatch_task` 的 `mode` / `agent` / `model` / `effort` / `worktree` / `extraArgs` 控制。
 
 ## 返工简报（配合 `resume_task`）
 
-返工时写入临时文件 `cli-rework-<n>.md`，只包含增量修复项，不重复首轮简报全文：
+返工时写入临时文件 `agy-pilot-rework-<n>.md`，只包含增量修复项，不重复首轮简报全文：
 
 ```markdown
 # 返工修改单（第 <1/2> 轮）
@@ -111,7 +112,7 @@
 仍按原压缩格式汇报：仅列出本轮新增改动、逐条对应 `[R1]/[R2]` 的修复说明，以及复验命令结果。
 ```
 
-调用方式：
+调用方式（仅适用于 `nativeSession: true` 的原生续跑引擎；`aider` 或未配置 `resumeArgsTemplate` 的自定义 CLI 等非原生续跑引擎会报错，需改用 `dispatch_task` 新开会话并附上下文）：
 
 ```json
 {
@@ -124,6 +125,7 @@
 
 ## 总控侧读取回传的约定
 
-1. `dispatch_task` / `resume_task` 返回文本包含 `--- RESULT ---`（执行端报告，超过 `maxResultChars` 会截断并指向完整日志）与 `--- STRUCTURED JSON ---`（结构化摘要）。
-2. 总控只解析结构化摘要（`ok`、`isError`、`exitCode`、`timedOut`、`sessionId`、`nativeSession`、`turns`、`logFile`、`resultTruncated`）与报告正文；需要排查失败原因时再定向读取 `logFile` 中的 `error` / `stderr` 字段，不整文件灌入上下文。
-3. 若报告缺少“自验结果”或状态为“阻塞/部分完成”，按验收规则核实或判定返工。
+1. `dispatch_task` / `resume_task` 返回文本包含 `--- RESULT ---`（执行端报告，超过单次调用参数 `maxResultChars`（未传时为内置默认值）会截断并指向完整日志）与 `--- STRUCTURED JSON ---`（结构化摘要）。
+2. 总控只解析结构化摘要（`ok`、`isError`、`exitCode`、`timedOut`、`sessionId`、`nativeSession`、`turns`、`logFile`、`resultTruncated`、`agent`、`model`、`error`、`subtype`）与报告正文；需要排查失败原因时再定向读取 `logFile` 中的 `error` / `stderr` 字段，不整文件灌入上下文。
+3. 若报告缺少“自验结果”或状态为“阻塞/部分完成”，按验收规则通过 `resume_task` 打回执行端核实补跑或返工，总控不代跑修改类 / 编译类 / 测试类命令。
+4. 若工具返回 `isError: true`、非 0 `exitCode`、`timedOut: true`，或配置的默认引擎不可用（`dispatch_task` 返回 `isError: true`、`error: "configured_default_unavailable"` 结构化错误，含 `configuredDefaultUnavailable`、`reason`、`installedAgents`、`message`，不会静默回退），立即按“委派失败与 2 轮熔断强制通知”停止任务链并向用户通知（附 `installedAgents` 供用户决策），不得静默降级或自行接管。

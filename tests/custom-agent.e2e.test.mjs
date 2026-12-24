@@ -9,7 +9,7 @@ import { makeTempDir, MOCK_CLI, extractSummary } from './helpers.mjs';
 function setup() {
   const dataDir = makeTempDir('agy-pilot-data-');
   const workDir = makeTempDir('agy-pilot-work-');
-  const exec = createToolExecutor({ dataDir, version: '0.1.0' });
+  const exec = createToolExecutor({ dataDir, version: '0.2.0' });
   const call = async (name, args) => {
     const res = await exec.callTool(name, args);
     return { res, text: res.content[0].text, isError: Boolean(res.isError) };
@@ -48,7 +48,15 @@ test('custom agent: register, dispatch via stdin/json, then resume same session'
   const regPayload = JSON.parse(reg.text);
   assert.equal(regPayload.agent.supportsSessionResume, true);
   assert.equal(regPayload.config.effective.defaultAgent, 'mockjson');
-  assert.equal(regPayload.config.effective.defaultModels.mockjson, 'mock-model-1');
+  assert.equal(regPayload.config.effective.agentSettings.mockjson.defaultModel, 'mock-model-1');
+  assert.deepEqual(Object.keys(regPayload.config.effective).sort(), [
+    'agentSettings',
+    'configuredDefaultUnavailable',
+    'customAgents',
+    'defaultAgent',
+    'installedAgents',
+    'timeoutSeconds',
+  ]);
 
   const d = await call('dispatch_task', { workDir, prompt: '请实现 X' });
   assert.equal(d.isError, false, d.text);
@@ -233,8 +241,8 @@ test('custom agent: jsonl parsing, timeout, truncation and error exits', async (
   assert.ok(logContent.stdout.includes('"promptSource":"stdin"'));
 });
 
-test('project config overrides routing and model; removing a custom agent clears default', async () => {
-  const { call, workDir } = setup();
+test('global config overrides routing and model; removing a custom agent clears default', async () => {
+  const { call, workDir, dataDir } = setup();
   for (const [id, flag] of [
     ['alpha', 'A'],
     ['beta', 'B'],
@@ -255,17 +263,15 @@ test('project config overrides routing and model; removing a custom agent clears
   }
   await call('set_config', { agent: 'alpha', defaultModel: 'alpha-override' });
   const scoped = await call('set_config', {
-    scope: 'project',
-    workDir,
     defaultAgent: 'beta',
     agent: 'alpha',
-    defaultModel: 'alpha-project-model',
+    defaultModel: 'alpha-config-model',
     defaultMode: 'full',
   });
   assert.equal(scoped.isError, false, scoped.text);
   const scopedPayload = JSON.parse(scoped.text);
   assert.equal(scopedPayload.config.effective.defaultAgent, 'beta');
-  assert.equal(scopedPayload.config.effective.agentSettings.alpha.defaultModel, 'alpha-project-model');
+  assert.equal(scopedPayload.config.effective.agentSettings.alpha.defaultModel, 'alpha-config-model');
   assert.equal(scopedPayload.config.effective.agentSettings.alpha.defaultMode, 'full');
 
   const d = await call('dispatch_task', { workDir, prompt: 'route me' });
@@ -278,26 +284,72 @@ test('project config overrides routing and model; removing a custom agent clears
 
   const dAlpha = await call('dispatch_task', { workDir, agent: 'alpha', prompt: 'p' });
   const sA = extractSummary(dAlpha.text);
-  assert.equal(sA.model, 'alpha-project-model');
+  assert.equal(sA.model, 'alpha-config-model');
   assert.equal(sA.mode, 'full');
   assert.ok(sA.result.startsWith('A:p'), sA.result);
 
-  const globalCfg = JSON.parse((await call('get_config', {})).text);
-  assert.equal(globalCfg.effective.defaultAgent, 'alpha');
-  assert.equal(globalCfg.effective.agentSettings.alpha.defaultModel, 'alpha-override');
-  assert.equal(globalCfg.projectConfigExists, false);
-  const projectCfg = JSON.parse((await call('get_config', { workDir })).text);
-  assert.equal(projectCfg.projectConfigExists, true);
-  assert.equal(projectCfg.effective.defaultAgent, 'beta');
-  assert.ok(projectCfg.projectConfigPath.endsWith(path.join('.agents', 'agy-pilot.json')));
+  const cfg = JSON.parse((await call('get_config', {})).text);
+  assert.deepEqual(Object.keys(cfg).sort(), ['agents', 'config', 'configPath', 'effective']);
+  assert.equal(cfg.configPath, path.join(path.resolve(dataDir), 'config.json'));
+  assert.equal(cfg.config.defaultAgent, 'beta');
+  assert.equal(cfg.effective.defaultAgent, 'beta');
+  assert.equal(cfg.effective.agentSettings.alpha.defaultModel, 'alpha-config-model');
+  assert.equal(cfg.effective.agentSettings.alpha.defaultMode, 'full');
+  assert.deepEqual(Object.keys(cfg.effective).sort(), [
+    'agentSettings',
+    'configuredDefaultUnavailable',
+    'customAgents',
+    'defaultAgent',
+    'installedAgents',
+    'timeoutSeconds',
+  ]);
+  assert.ok(Array.isArray(cfg.agents));
 
+  // Removing the configured default clears defaultAgent.
+  await call('set_config', { defaultAgent: 'alpha' });
   const rm = await call('remove_custom_agent', { id: 'alpha' });
   assert.equal(rm.isError, false, rm.text);
   const rmPayload = JSON.parse(rm.text);
   assert.equal(rmPayload.removed, 'alpha');
   assert.equal(rmPayload.config.effective.customAgents.alpha, undefined);
-  assert.equal(rmPayload.config.globalConfig.defaultAgent, undefined);
+  assert.equal(rmPayload.config.effective.defaultAgent, '');
+  assert.equal(rmPayload.config.config.defaultAgent, '');
+
+  const rmBeta = await call('remove_custom_agent', { id: 'beta' });
+  assert.equal(rmBeta.isError, false, rmBeta.text);
   const missing = await call('remove_custom_agent', { id: 'alpha' });
   assert.equal(missing.isError, true);
   assert.match(missing.text, /not found/);
+});
+
+test('configured default unavailable is not silently replaced by dispatch_task', async () => {
+  const { call, workDir } = setup();
+  const candidate = await call('register_custom_agent', {
+    id: 'candidate',
+    command: process.execPath,
+    argsTemplate: [MOCK_CLI, '--format', 'text'],
+    outputFormat: 'text',
+  });
+  assert.equal(candidate.isError, false, candidate.text);
+  assert.equal(JSON.parse(candidate.text).agent.name, 'candidate');
+
+  const missingDefault = await call('register_custom_agent', {
+    id: 'ghostcli',
+    command: 'agy-pilot-definitely-missing-cli-xyz',
+    argsTemplate: [MOCK_CLI],
+    setAsDefault: true,
+  });
+  assert.equal(missingDefault.isError, false, missingDefault.text);
+
+  const res = await call('dispatch_task', { workDir, prompt: 'should not fallback' });
+  assert.equal(res.isError, true);
+  const payload = JSON.parse(res.text);
+  assert.equal(payload.isError, true);
+  assert.equal(payload.error, 'configured_default_unavailable');
+  assert.equal(payload.configuredDefaultUnavailable, 'ghostcli');
+  assert.ok(Array.isArray(payload.installedAgents));
+  assert.ok(payload.installedAgents.includes('candidate'), `installedAgents=${payload.installedAgents.join(',')}`);
+  assert.ok(!payload.installedAgents.includes('ghostcli'));
+  assert.match(payload.message, /请通知用户决定/);
+  assert.match(payload.message, /不得静默切换引擎/);
 });

@@ -1,7 +1,7 @@
 import { StringDecoder } from 'node:string_decoder';
 
 export const SERVER_INSTRUCTIONS =
-  'AGY Pilot MCP server: route coding tasks to external CLI agents (Claude Code, Codex, OpenCode, Gemini, Qwen, Aider or custom CLIs) via dispatch_task / resume_task, and manage configuration via detect_agents / get_config / set_config / register_custom_agent / remove_custom_agent. Use the agy-pilot skill for the full orchestration workflow.';
+  'AGY Pilot MCP server: route coding tasks to external CLI agents (Claude Code, Codex, OpenCode, Gemini, Qwen, Aider or custom CLIs) via dispatch_task / resume_task, and manage configuration via get_config / set_config / register_custom_agent / remove_custom_agent. Use the agy-pilot skill for the full orchestration workflow.';
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -13,7 +13,7 @@ function isPlainObject(v) {
  */
 export function createMcpServer({
   name = 'agy-pilot',
-  version = '0.1.0',
+  version = '0.2.0',
   definitions = [],
   callTool,
   input = process.stdin,

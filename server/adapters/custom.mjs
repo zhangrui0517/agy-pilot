@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createTempDir, removeDirSafe, stripAnsi } from '../exec-utils.mjs';
+import { normalizeCustomDefinition } from '../config-store.mjs';
 import {
   withReadonlySuffix,
   parseJsonLoose,
@@ -10,6 +11,8 @@ import {
   extractStringAtPaths,
   coerceToString,
 } from './base.mjs';
+
+export { normalizeCustomDefinition };
 
 export const PLACEHOLDER_PATTERN = /\{\{(prompt|promptFile|model|sessionId|workDir|mode)\}\}/g;
 const SESSION_KEYS = ['sessionId', 'session_id', 'sessionID', 'thread_id', 'threadId', 'conversation_id'];
@@ -59,29 +62,6 @@ export function tokenizeArgs(template) {
 function templateToText(template) {
   if (Array.isArray(template)) return template.filter((t) => typeof t === 'string').join(' ');
   return typeof template === 'string' ? template : '';
-}
-
-export function normalizeCustomDefinition(def = {}) {
-  const env = {};
-  if (def.env && typeof def.env === 'object' && !Array.isArray(def.env)) {
-    for (const [k, v] of Object.entries(def.env)) {
-      if (typeof v === 'string') env[k] = v;
-    }
-  }
-  return {
-    id: String(def.id || '').trim(),
-    name: String(def.name || def.id || '').trim(),
-    command: String(def.command || '').trim(),
-    argsTemplate: def.argsTemplate ?? '',
-    resumeArgsTemplate: def.resumeArgsTemplate ?? '',
-    inputMode: typeof def.inputMode === 'string' ? def.inputMode.trim() : '',
-    modelFlag: typeof def.modelFlag === 'string' ? def.modelFlag.trim() : '',
-    outputFormat: ['text', 'json', 'jsonl'].includes(def.outputFormat) ? def.outputFormat : 'text',
-    resultField: typeof def.resultField === 'string' ? def.resultField.trim() : '',
-    sessionIdField: typeof def.sessionIdField === 'string' ? def.sessionIdField.trim() : '',
-    env,
-    defaultModel: typeof def.defaultModel === 'string' ? def.defaultModel.trim() : '',
-  };
 }
 
 function extractResultValue(obj, resultField) {
@@ -226,8 +206,7 @@ export function parseCustomOutput({ stdout, stderr, exitCode, ctx }, rawDef) {
 
 export function createCustomAdapter(rawDef) {
   const def = normalizeCustomDefinition(rawDef);
-  const resumeText = templateToText(def.resumeArgsTemplate);
-  const supportsSessionResume = resumeText.trim().length > 0 && tokenizeArgs(def.resumeArgsTemplate).length > 0;
+  const supportsSessionResume = def.supportsSessionResume;
 
   return {
     id: def.id,

@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import {
   resolveDataDir,
   readConfig,
@@ -9,6 +8,7 @@ import {
   normalizeEffort,
   normalizeExtraArgs,
   normalizeTimeoutSeconds,
+  normalizeWaitSeconds,
   normalizePositiveNumber,
   setConfig as storeSetConfig,
   registerCustomAgent as storeRegisterCustomAgent,
@@ -17,9 +17,12 @@ import {
   VALID_EFFORTS,
   DEFAULT_TIMEOUT_SECONDS,
   DEFAULT_MAX_RESULT_CHARS,
+  DEFAULT_WAIT_SECONDS,
+  MAX_WAIT_SECONDS,
 } from './config-store.mjs';
-import { recordSession, findSession, sessionsFilePath } from './session-store.mjs';
-import { findExecutable, runProcess, writeLog, truncateText } from './exec-utils.mjs';
+import { findSession, sessionsFilePath } from './session-store.mjs';
+import { findExecutable } from './exec-utils.mjs';
+import { createTaskManager } from './task-manager.mjs';
 import { createAdapterRegistry, resolveActiveAgent, detectAllAgents } from './adapters/registry.mjs';
 
 const workDirProp = {
@@ -46,6 +49,10 @@ const worktreeProp = {
   anyOf: [{ type: 'string' }, { type: 'boolean' }],
   description:
     'Run in an isolated git worktree. Pass true or a worktree name (agent support required).',
+};
+const waitSecondsProp = {
+  type: 'number',
+  description: `Maximum seconds to wait in this single MCP call before returning status="running" with a taskId (default ${DEFAULT_WAIT_SECONDS}, range 0-${MAX_WAIT_SECONDS}, safely below Antigravity's 180s MCP timeout). Pass 0 to return immediately. Use wait_task to keep waiting without killing the running task.`,
 };
 const templateProp = (description) => ({
   anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
@@ -187,7 +194,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: 'dispatch_task',
     description:
-      'Dispatch a task to a CLI coding agent. Routes to args.agent, otherwise the configured defaultAgent (if unavailable it fails with a structured error listing installed candidates and never silently switches engines), otherwise (zero-config) the first installed agent. Resolves model/mode/effort from call args over per-agent config. Saves a full log and session record, returns a readable summary plus structured JSON.',
+      'Dispatch a task to a CLI coding agent. Routes to args.agent, otherwise the configured defaultAgent (if unavailable it fails with a structured error listing installed candidates and never silently switches engines), otherwise (zero-config) the first installed agent. Resolves model/mode/effort from call args over per-agent config. Waits up to waitSeconds (default 120s, max 150s) to stay safely under Antigravity 3-minute MCP timeout: fast tasks return the full result directly; longer tasks return status="running" with a taskId so you can continue waiting via wait_task without losing work.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -211,8 +218,9 @@ export const TOOL_DEFINITIONS = [
         extraArgs: extraArgsProp,
         timeoutSeconds: {
           type: 'number',
-          description: 'Timeout in seconds for this run (defaults to configured timeoutSeconds).',
+          description: 'Total execution timeout in seconds for the CLI task (defaults to configured timeoutSeconds, e.g. 600s).',
         },
+        waitSeconds: waitSecondsProp,
         maxResultChars: {
           type: 'number',
           description: `Maximum characters of the agent result included in the response (full output stays in the log file). Default ${DEFAULT_MAX_RESULT_CHARS}.`,
@@ -229,7 +237,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: 'resume_task',
     description:
-      'Resume an existing agent session (rework round) by sessionId. Looks up the original agent, workDir, mode and model from the session store and passes the incremental prompt. Fails with a clear error if the agent does not support native session resume.',
+      'Resume an existing agent session (rework round) by sessionId. Looks up the original agent, workDir, mode and model from the session store and passes the incremental prompt. Waits up to waitSeconds (default 120s, max 150s); if still running, returns status="running" with a taskId to continue via wait_task. Fails with a clear error if the agent does not support native session resume.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -254,13 +262,51 @@ export const TOOL_DEFINITIONS = [
         mode: modeProp,
         effort: effortProp,
         extraArgs: extraArgsProp,
-        timeoutSeconds: { type: 'number', description: 'Timeout in seconds for this run.' },
+        timeoutSeconds: { type: 'number', description: 'Total execution timeout in seconds for this resumed run.' },
+        waitSeconds: waitSecondsProp,
         maxResultChars: {
           type: 'number',
           description: `Maximum characters of the agent result included in the response. Default ${DEFAULT_MAX_RESULT_CHARS}.`,
         },
       },
       required: ['sessionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'wait_task',
+    description:
+      'Wait for a running task started by dispatch_task or resume_task (or fetch its completed result). Blocks up to waitSeconds (default 120s, max 150s) and returns immediately when the CLI agent finishes; if still running when waitSeconds elapses, returns status="running" (isError=false) so you can call wait_task again without hitting Antigravity 3-minute MCP timeout.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: {
+          type: 'string',
+          description: 'Task id returned when dispatch_task or resume_task returned status="running".',
+        },
+        waitSeconds: waitSecondsProp,
+        maxResultChars: {
+          type: 'number',
+          description: `Optional override for maximum result characters when returning a completed task (default ${DEFAULT_MAX_RESULT_CHARS}).`,
+        },
+      },
+      required: ['taskId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'cancel_task',
+    description:
+      'Cancel an in-flight task started by dispatch_task or resume_task, terminating its process tree and returning the final structured summary. Safe to call on already-finished tasks.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: {
+          type: 'string',
+          description: 'Task id to cancel.',
+        },
+      },
+      required: ['taskId'],
       additionalProperties: false,
     },
   },
@@ -369,6 +415,8 @@ function formatSummaryText(summary, label) {
   const lines = [
     `=== ${label} ===`,
     `ok: ${summary.ok}`,
+    `status: ${summary.status || (summary.ok ? 'completed' : 'failed')}`,
+    `task_id: ${summary.taskId || ''}`,
     `agent: ${summary.agent} (${summary.agentName})`,
     `model: ${summary.model || '(agent default)'}`,
     `mode: ${summary.mode}`,
@@ -383,6 +431,7 @@ function formatSummaryText(summary, label) {
     `duration_ms: ${summary.durationMs}`,
     `log_file: ${summary.logFile || '(not written)'}`,
   ];
+  if (summary.cancelled) lines.push('cancelled: true');
   if (summary.error) lines.push(`error: ${summary.error}`);
   lines.push('--- RESULT ---');
   lines.push(summary.result || '(empty)');
@@ -391,178 +440,39 @@ function formatSummaryText(summary, label) {
   return lines.join('\n');
 }
 
-async function executeAdapterTask({
-  dataDir,
-  adapter,
-  workDir,
-  prompt,
-  mode,
-  model,
-  effort,
-  worktree,
-  extraArgs,
-  timeoutSeconds,
-  maxResultChars,
-  appendSystemPrompt,
-  sessionId,
-  isResume,
-  previousSession,
-}) {
-  const ctx = {
-    prompt,
-    workDir,
-    mode,
-    model: model || '',
-    effort: effort || '',
-    worktree: worktree || '',
-    sessionId: sessionId || '',
-    isResume: Boolean(isResume),
-    appendSystemPrompt: appendSystemPrompt || '',
-    extraArgs,
-    dataDir,
-  };
-
-  const built = await adapter.buildCommand(ctx);
-  let run;
-  let parsed;
-  try {
-    run = await runProcess({
-      command: built.command,
-      args: built.args || [],
-      cwd: built.cwd || workDir,
-      env: built.env || {},
-      stdin: typeof built.stdin === 'string' ? built.stdin : undefined,
-      timeoutSeconds,
-    });
-    parsed = adapter.parseOutput({
-      stdout: run.stdout,
-      stderr: run.stderr,
-      exitCode: run.exitCode,
-      ctx,
-      command: built,
-      timedOut: run.timedOut,
-      spawnError: run.spawnError,
-    });
-    if (run.timedOut) {
-      parsed.isError = true;
-      parsed.error = `Execution timed out after ${timeoutSeconds}s and the process tree was terminated.`;
-    } else if (run.spawnError) {
-      parsed.isError = true;
-      parsed.error = `Failed to start "${built.command}": ${run.spawnError.message}`;
-    }
-  } finally {
-    if (built && typeof built.cleanup === 'function') {
-      try {
-        await built.cleanup();
-      } catch {
-        // best-effort cleanup
-      }
-    }
-  }
-
-  const isError =
-    Boolean(parsed.isError) || run.exitCode !== 0 || Boolean(run.timedOut) || Boolean(run.spawnError);
-  let error = parsed.error || '';
-  if (isError && !error) {
-    if (run.spawnError) error = `Failed to start "${built.command}": ${run.spawnError.message}`;
-    else if (run.timedOut) error = `Execution timed out after ${timeoutSeconds}s.`;
-    else error = (run.stderr || '').trim().slice(0, 500) || `Agent exited with code ${run.exitCode}`;
-  }
-
-  const supportsResume = adapter.supportsSessionResume !== false;
-  const parsedSid = parsed.sessionId && String(parsed.sessionId).trim() ? String(parsed.sessionId).trim() : '';
-  const nativeSession = supportsResume && Boolean(parsedSid);
-  const nativeId = nativeSession ? parsedSid : '';
-  const previousKey = previousSession?.sessionId || '';
-  const storedId = isResume
-    ? previousKey || nativeId || `local-${crypto.randomBytes(6).toString('hex')}`
-    : nativeId || `local-${crypto.randomBytes(6).toString('hex')}`;
-  const turns = isResume ? (previousSession?.turns || 0) + 1 : 1;
-
-  let logFile = '';
-  try {
-    logFile = writeLog(dataDir, adapter.id, {
-      timestamp: new Date().toISOString(),
-      agent: adapter.id,
-      agentName: adapter.name,
-      model: model || '',
-      mode,
-      workDir,
-      resumed: Boolean(isResume),
-      requestedSessionId: sessionId || '',
-      sessionId: storedId,
-      nativeSession,
-      command: built.command,
-      args: built.args || [],
-      exitCode: run.exitCode,
-      timedOut: Boolean(run.timedOut),
-      durationMs: run.durationMs,
-      isError,
-      error,
-      stdout: run.stdout,
-      stderr: run.stderr,
-    });
-  } catch {
-    logFile = '';
-  }
-
-  const fullText = typeof parsed.text === 'string' ? parsed.text : '';
-  const max = Number.isFinite(maxResultChars) && maxResultChars > 0
-    ? Math.floor(maxResultChars)
-    : DEFAULT_MAX_RESULT_CHARS;
-  const cut = truncateText(fullText, max);
-  let resultText = cut.text;
-  if (cut.truncated) {
-    resultText += `\n\n...[TRUNCATED at ${max} chars; original ${fullText.length} chars${
-      logFile ? `; full output saved to: ${logFile}` : ''
-    }]`;
-  }
-
-  const summary = {
-    ok: !isError,
-    agent: adapter.id,
-    agentName: adapter.name,
-    model: model || '',
-    mode,
-    workDir,
-    sessionId: storedId,
-    nativeSession,
-    resumed: Boolean(isResume),
-    turns,
-    exitCode: run.exitCode,
-    timedOut: Boolean(run.timedOut),
-    isError,
-    error,
-    durationMs: run.durationMs,
-    logFile,
-    result: resultText,
-    resultChars: fullText.length,
-    resultTruncated: cut.truncated,
-  };
-  if (parsed.usage !== undefined) summary.usage = parsed.usage;
-  if (parsed.costUsd !== undefined) summary.costUsd = parsed.costUsd;
-  if (parsed.subtype) summary.subtype = parsed.subtype;
-
-  try {
-    recordSession(dataDir, {
-      sessionId: storedId,
-      nativeSession,
-      agent: adapter.id,
-      model: model || '',
-      workDir,
-      mode,
-      turns,
-      logFile,
-    });
-  } catch {
-    // session persistence failure must not discard the task result
-  }
-  return summary;
+function formatRunningText(snapshot) {
+  const lines = [
+    '=== AGY_PILOT_RUNNING ===',
+    `status: ${snapshot.status}`,
+    `task_id: ${snapshot.taskId}`,
+    `agent: ${snapshot.agent} (${snapshot.agentName})`,
+    `model: ${snapshot.model || '(agent default)'}`,
+    `mode: ${snapshot.mode}`,
+    `work_dir: ${snapshot.workDir}`,
+    `resumed: ${snapshot.resumed}`,
+    `pid: ${snapshot.pid ?? '(unknown)'}`,
+    `elapsed_ms: ${snapshot.elapsedMs}`,
+    `timeout_seconds: ${snapshot.timeoutSeconds}`,
+    `remaining_timeout_ms: ${snapshot.remainingTimeoutMs}`,
+    `stdout_bytes: ${snapshot.stdoutBytes}`,
+    `stderr_bytes: ${snapshot.stderrBytes}`,
+    `last_output_at: ${snapshot.lastOutputAt || '(none yet)'}`,
+    `next_action: Task is still running (NOT an error). Call wait_task with {"taskId": "${snapshot.taskId}"} to continue waiting, or cancel_task to abort.`,
+    '--- STRUCTURED JSON ---',
+    JSON.stringify(snapshot, null, 2),
+  ];
+  return lines.join('\n');
 }
 
-export function createToolExecutor({ dataDir, version = '0.2.0', name = 'agy-pilot' } = {}) {
+export function createToolExecutor({
+  dataDir,
+  version = '0.3.0',
+  name = 'agy-pilot',
+  progressIntervalMs,
+} = {}) {
   const resolvedDataDir = resolveDataDir(dataDir);
   const ctx = { dataDir: resolvedDataDir, version, name };
+  const taskManager = createTaskManager({ dataDir: resolvedDataDir, progressIntervalMs });
 
   async function handleGetConfig(args) {
     if (args.includeModels !== undefined && typeof args.includeModels !== 'boolean') {
@@ -642,7 +552,7 @@ export function createToolExecutor({ dataDir, version = '0.2.0', name = 'agy-pil
     };
   }
 
-  async function handleDispatchTask(args) {
+  async function handleDispatchTask(args, context) {
     const workDir = requiredDir(args.workDir, 'workDir');
     const prompt = loadPrompt(args, workDir);
     const read = readConfig(ctx.dataDir);
@@ -710,14 +620,16 @@ export function createToolExecutor({ dataDir, version = '0.2.0', name = 'agy-pil
     const timeoutSeconds = normalizeTimeoutSeconds(args.timeoutSeconds, {
       fallback: config.timeoutSeconds || DEFAULT_TIMEOUT_SECONDS,
     });
+    const waitSeconds = normalizeWaitSeconds(args.waitSeconds, {
+      fallback: DEFAULT_WAIT_SECONDS,
+    });
     const maxResultChars = normalizePositiveNumber(args.maxResultChars, {
       fallback: DEFAULT_MAX_RESULT_CHARS,
       field: 'maxResultChars',
     });
     const appendSystemPrompt = optString(args, 'appendSystemPrompt') || '';
 
-    const summary = await executeAdapterTask({
-      dataDir: ctx.dataDir,
+    const taskId = await taskManager.startTask({
       adapter,
       workDir,
       prompt,
@@ -732,12 +644,21 @@ export function createToolExecutor({ dataDir, version = '0.2.0', name = 'agy-pil
       sessionId: '',
       isResume: false,
       previousSession: null,
+      agentSelection: selectionSource,
     });
-    summary.agentSelection = selectionSource;
-    return { text: formatSummaryText(summary, 'AGY_PILOT_DISPATCH'), isError: !summary.ok };
+    const waited = await taskManager.waitForTask(taskId, {
+      waitSeconds,
+      maxResultChars,
+      signal: context?.signal,
+      onProgress: context?.sendProgress,
+    });
+    if (waited.running) {
+      return { text: formatRunningText(waited.snapshot), isError: false };
+    }
+    return { text: formatSummaryText(waited.summary, waited.label), isError: !waited.summary.ok };
   }
 
-  async function handleResumeTask(args) {
+  async function handleResumeTask(args, context) {
     const requested = (optString(args, 'sessionId') || '').trim();
     if (!requested) throw new Error('"sessionId" is required and must be a non-empty string.');
     const previous = findSession(ctx.dataDir, requested);
@@ -789,6 +710,9 @@ export function createToolExecutor({ dataDir, version = '0.2.0', name = 'agy-pil
     const timeoutSeconds = normalizeTimeoutSeconds(args.timeoutSeconds, {
       fallback: config.timeoutSeconds || DEFAULT_TIMEOUT_SECONDS,
     });
+    const waitSeconds = normalizeWaitSeconds(args.waitSeconds, {
+      fallback: DEFAULT_WAIT_SECONDS,
+    });
     const maxResultChars = normalizePositiveNumber(args.maxResultChars, {
       fallback: DEFAULT_MAX_RESULT_CHARS,
       field: 'maxResultChars',
@@ -797,8 +721,7 @@ export function createToolExecutor({ dataDir, version = '0.2.0', name = 'agy-pil
       throw new Error('"worktree" is not supported by resume_task; resume uses the original workspace.');
     }
 
-    const summary = await executeAdapterTask({
-      dataDir: ctx.dataDir,
+    const taskId = await taskManager.startTask({
       adapter,
       workDir,
       prompt,
@@ -813,9 +736,47 @@ export function createToolExecutor({ dataDir, version = '0.2.0', name = 'agy-pil
       sessionId: requested,
       isResume: true,
       previousSession: previous,
+      agentSelection: 'session',
     });
-    summary.agentSelection = 'session';
-    return { text: formatSummaryText(summary, 'AGY_PILOT_RESUME'), isError: !summary.ok };
+    const waited = await taskManager.waitForTask(taskId, {
+      waitSeconds,
+      maxResultChars,
+      signal: context?.signal,
+      onProgress: context?.sendProgress,
+    });
+    if (waited.running) {
+      return { text: formatRunningText(waited.snapshot), isError: false };
+    }
+    return { text: formatSummaryText(waited.summary, waited.label), isError: !waited.summary.ok };
+  }
+
+  async function handleWaitTask(args, context) {
+    const taskId = (optString(args, 'taskId') || '').trim();
+    if (!taskId) throw new Error('"taskId" is required and must be a non-empty string.');
+    const waitSeconds = normalizeWaitSeconds(args.waitSeconds, {
+      fallback: DEFAULT_WAIT_SECONDS,
+    });
+    const maxResultChars =
+      args.maxResultChars !== undefined && args.maxResultChars !== null && args.maxResultChars !== ''
+        ? normalizePositiveNumber(args.maxResultChars, { field: 'maxResultChars' })
+        : undefined;
+    const waited = await taskManager.waitForTask(taskId, {
+      waitSeconds,
+      maxResultChars,
+      signal: context?.signal,
+      onProgress: context?.sendProgress,
+    });
+    if (waited.running) {
+      return { text: formatRunningText(waited.snapshot), isError: false };
+    }
+    return { text: formatSummaryText(waited.summary, waited.label), isError: !waited.summary.ok };
+  }
+
+  async function handleCancelTask(args) {
+    const taskId = (optString(args, 'taskId') || '').trim();
+    if (!taskId) throw new Error('"taskId" is required and must be a non-empty string.');
+    const cancelled = await taskManager.cancelTask(taskId);
+    return { text: formatSummaryText(cancelled.summary, cancelled.label), isError: false };
   }
 
   const handlers = {
@@ -825,11 +786,14 @@ export function createToolExecutor({ dataDir, version = '0.2.0', name = 'agy-pil
     remove_custom_agent: handleRemoveCustomAgent,
     dispatch_task: handleDispatchTask,
     resume_task: handleResumeTask,
+    wait_task: handleWaitTask,
+    cancel_task: handleCancelTask,
   };
 
   return {
     definitions: TOOL_DEFINITIONS,
-    async callTool(toolName, rawArgs = {}) {
+    shutdown: () => taskManager.shutdown(),
+    async callTool(toolName, rawArgs = {}, context = {}) {
       const handler = handlers[toolName];
       if (!handler) {
         return { content: [{ type: 'text', text: `Unknown tool: ${toolName}` }], isError: true };
@@ -841,7 +805,7 @@ export function createToolExecutor({ dataDir, version = '0.2.0', name = 'agy-pil
         };
       }
       try {
-        const out = await handler(rawArgs || {});
+        const out = await handler(rawArgs || {}, context);
         return { content: [{ type: 'text', text: out.text }], isError: Boolean(out.isError) };
       } catch (err) {
         return {

@@ -1,7 +1,7 @@
 import { StringDecoder } from 'node:string_decoder';
 
 export const SERVER_INSTRUCTIONS =
-  'AGY Pilot MCP server: route coding tasks to external CLI agents (Claude Code, Codex, OpenCode, Gemini, Qwen, Aider or custom CLIs) via dispatch_task / resume_task, and manage configuration via get_config / set_config / register_custom_agent / remove_custom_agent. Use the agy-pilot skill for the full orchestration workflow.';
+  'AGY Pilot MCP server: route coding tasks to external CLI agents (Claude Code, Codex, OpenCode, Gemini, Qwen, Aider or custom CLIs) via dispatch_task / resume_task / wait_task / cancel_task, and manage configuration via get_config / set_config / register_custom_agent / remove_custom_agent. When a long task returns status="running" with a taskId, call wait_task({ taskId }) to continue waiting safely under the 3-minute MCP call timeout. Use the agy-pilot skill for the full orchestration workflow.';
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -13,14 +13,16 @@ function isPlainObject(v) {
  */
 export function createMcpServer({
   name = 'agy-pilot',
-  version = '0.2.0',
+  version = '0.3.0',
   definitions = [],
   callTool,
+  onClose,
   input = process.stdin,
   output = process.stdout,
   logger = (msg) => process.stderr.write(`${msg}\n`),
 }) {
   const toolNames = new Set(definitions.map((d) => d.name));
+  const inFlight = new Map();
 
   function send(message) {
     try {
@@ -84,9 +86,22 @@ export function createMcpServer({
           return;
         }
         case 'notifications/initialized':
-        case 'notifications/cancelled':
           // Notifications never receive a response.
           return;
+        case 'notifications/cancelled': {
+          if (isPlainObject(params) && Object.prototype.hasOwnProperty.call(params, 'requestId')) {
+            const controller = inFlight.get(params.requestId);
+            if (controller) {
+              inFlight.delete(params.requestId);
+              try {
+                controller.abort();
+              } catch {
+                // ignore abort errors
+              }
+            }
+          }
+          return;
+        }
         case 'ping':
           if (hasId) sendResult(id, {});
           return;
@@ -113,7 +128,36 @@ export function createMcpServer({
             sendError(id, -32603, 'Internal error: tool executor is not configured');
             return;
           }
-          const result = await callTool(toolName, rawArgs || {});
+          const controller = new AbortController();
+          inFlight.set(id, controller);
+          const progressToken =
+            isPlainObject(params._meta) &&
+            (typeof params._meta.progressToken === 'string' ||
+              typeof params._meta.progressToken === 'number')
+              ? params._meta.progressToken
+              : undefined;
+          const sendProgress =
+            progressToken === undefined
+              ? undefined
+              : ({ progress, total, message } = {}) => {
+                  if (controller.signal.aborted) return;
+                  const payload = { progressToken, progress: Number.isFinite(progress) ? progress : 0 };
+                  if (Number.isFinite(total)) payload.total = total;
+                  if (typeof message === 'string' && message) payload.message = message;
+                  send({ jsonrpc: '2.0', method: 'notifications/progress', params: payload });
+                };
+
+          let result;
+          try {
+            result = await callTool(toolName, rawArgs || {}, {
+              progressToken,
+              sendProgress,
+              signal: controller.signal,
+            });
+          } finally {
+            inFlight.delete(id);
+          }
+          if (controller.signal.aborted) return;
           if (result && Array.isArray(result.content)) {
             const response = { content: result.content };
             if (result.isError) response.isError = true;
@@ -170,6 +214,21 @@ export function createMcpServer({
       const finish = () => {
         if (closed) return;
         closed = true;
+        for (const controller of inFlight.values()) {
+          try {
+            controller.abort();
+          } catch {
+            // ignore
+          }
+        }
+        inFlight.clear();
+        if (typeof onClose === 'function') {
+          try {
+            onClose();
+          } catch (err) {
+            logger(`[agy-pilot] onClose error: ${err?.message || err}`);
+          }
+        }
         Promise.allSettled([...pending]).then(() => resolve());
       };
 

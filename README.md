@@ -31,6 +31,7 @@ agy plugin install https://github.com/zhangrui0517/agy-pilot
 ## 日常使用
 
 - 正常提出需求即可：任何涉及读取 / 检索 / 修改文件、实现、排错、测试 / 构建、文档修改或 Git 写操作的任务（无论多小，哪怕 1 行、1 个文件），都会先激活 `agy-pilot` Skill 并自动派给默认 CLI 智能体执行，再由 Antigravity 验收、必要时返工。
+- 长任务支持（规避 3 分钟 MCP 调用超时）：`dispatch_task` / `resume_task` 单次等待窗口默认 120 秒（上限 150 秒），超时未结束会返回 `status: "running"` 与 `taskId`，由总控通过 `wait_task` 自动阻塞续等直到完成，必要时可用 `cancel_task` 终止，同时支持 MCP `notifications/progress` 进度心跳与 `notifications/cancelled` 取消信号。
 - 临时指定引擎或模型：「这次用 opencode 帮我排查登录问题」「用 claude 跑一下这个重构」。
 - 只有零文件读取、零命令执行的纯概念 / 对话问答由 Antigravity 直接回答；总控只负责派单、配置 / 会话查询与轻量只读验收，不自行改代码。
 - 委派失败（引擎未安装、权限阻塞、超时、2 轮返工熔断等）会立即通知你并给出可选方案，不会静默降级为 Antigravity 自行执行；若配置的默认引擎不可用，会直接返回结构化错误并列出本机已安装的引擎供你决策，不会静默切换到其它引擎。
@@ -79,7 +80,7 @@ agy plugin install https://github.com/zhangrui0517/agy-pilot
    ```
    若该设备是通过本地目录挂载或手工写入 `plugins.json` 安装的，则在对应本地仓库执行 `git pull` 后重装 / 重启 Antigravity。
 3. **配置与会话数据的存储位置**：用户配置与会话数据保存在独立数据目录 `${PLUGIN_DATA}`（默认 `~/.gemini/config/agy-pilot-data/`，包含 `config.json`、`sessions.json` 与 `logs/`），与插件安装目录分离。但不同版本 `agy` CLI 的 `uninstall` 行为可能存在差异，为稳妥起见，建议在执行 `uninstall` 前先备份该目录下的 `config.json`。
-4. 重启或新开 Antigravity 会话后，执行 `agy plugin list` 核对版本号（例如 `0.2.0`），确认新版本已生效。
+4. 重启或新开 Antigravity 会话后，执行 `agy plugin list` 核对版本号（例如 `0.3.0`），确认新版本已生效。
 5. 若某些设备曾手工配置过 `~/.gemini/config/AGENTS.md` 的旧版委派规则：由于全局目录优先级高于插件自带规则，请清理或停用旧规则，以免与插件规则冲突。
 
 ## License

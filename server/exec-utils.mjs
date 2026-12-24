@@ -141,10 +141,10 @@ function killProcessTree(child) {
 }
 
 /**
- * Spawn a CLI process and capture stdout/stderr with timeout handling.
- * Never rejects: spawn failures are reported via `spawnError` / `notFound`.
+ * Spawn a CLI process and return a cancellable handle with live byte stats.
+ * The returned `promise` never rejects: spawn failures are reported via `spawnError` / `notFound`.
  */
-export async function runProcess({
+export function startProcess({
   command,
   args = [],
   cwd,
@@ -152,23 +152,38 @@ export async function runProcess({
   stdin,
   timeoutSeconds = 900,
   maxOutputBytes = MAX_CAPTURE_BYTES,
+  onOutput,
 }) {
   const startedAt = Date.now();
   const resolvedPath = findExecutable(command);
   if (!resolvedPath) {
     const err = new Error(`Executable not found: ${command}`);
     err.code = 'ENOENT';
-    return {
+    const result = {
       exitCode: -1,
       signal: null,
       stdout: '',
       stderr: err.message,
       timedOut: false,
+      cancelled: false,
       durationMs: Date.now() - startedAt,
       spawnError: err,
       notFound: true,
       resolvedPath: '',
       outputTruncated: false,
+    };
+    return {
+      pid: null,
+      resolvedPath: '',
+      promise: Promise.resolve(result),
+      cancel: () => false,
+      getStats: () => ({
+        pid: null,
+        elapsedMs: Date.now() - startedAt,
+        stdoutBytes: 0,
+        stderrBytes: 0,
+        lastOutputAt: null,
+      }),
     };
   }
 
@@ -206,18 +221,20 @@ export async function runProcess({
     };
   }
 
-  return await new Promise((resolve) => {
-    let settled = false;
-    let timedOut = false;
-    let timer = null;
-    let outBytes = 0;
-    let errBytes = 0;
-    let outTruncated = false;
-    let errTruncated = false;
-    const outChunks = [];
-    const errChunks = [];
-    let child;
+  let settled = false;
+  let timedOut = false;
+  let cancelled = false;
+  let timer = null;
+  let outBytes = 0;
+  let errBytes = 0;
+  let outTruncated = false;
+  let errTruncated = false;
+  let lastOutputAt = null;
+  const outChunks = [];
+  const errChunks = [];
+  let child = null;
 
+  const promise = new Promise((resolve) => {
     const finish = (exitCode, signal, spawnError) => {
       if (settled) return;
       settled = true;
@@ -229,6 +246,7 @@ export async function runProcess({
         stderr:
           Buffer.concat(errChunks).toString('utf8') + (errTruncated ? '\n...[stderr truncated]' : ''),
         timedOut,
+        cancelled,
         durationMs: Date.now() - startedAt,
         spawnError: spawnError || null,
         notFound: Boolean(spawnError && spawnError.code === 'ENOENT'),
@@ -248,26 +266,42 @@ export async function runProcess({
     child.on('close', (code, signal) => finish(code, signal, null));
 
     child.stdout?.on('data', (chunk) => {
+      lastOutputAt = Date.now();
       if (outBytes >= maxOutputBytes) {
         outTruncated = true;
-        return;
+      } else {
+        const remain = maxOutputBytes - outBytes;
+        const slice = chunk.length > remain ? chunk.subarray(0, remain) : chunk;
+        outChunks.push(slice);
+        outBytes += slice.length;
+        if (slice.length < chunk.length) outTruncated = true;
       }
-      const remain = maxOutputBytes - outBytes;
-      const slice = chunk.length > remain ? chunk.subarray(0, remain) : chunk;
-      outChunks.push(slice);
-      outBytes += slice.length;
-      if (slice.length < chunk.length) outTruncated = true;
+      if (typeof onOutput === 'function') {
+        try {
+          onOutput({ stream: 'stdout', bytes: chunk.length, totalBytes: outBytes });
+        } catch {
+          // ignore observer errors
+        }
+      }
     });
     child.stderr?.on('data', (chunk) => {
+      lastOutputAt = Date.now();
       if (errBytes >= maxOutputBytes) {
         errTruncated = true;
-        return;
+      } else {
+        const remain = maxOutputBytes - errBytes;
+        const slice = chunk.length > remain ? chunk.subarray(0, remain) : chunk;
+        errChunks.push(slice);
+        errBytes += slice.length;
+        if (slice.length < chunk.length) errTruncated = true;
       }
-      const remain = maxOutputBytes - errBytes;
-      const slice = chunk.length > remain ? chunk.subarray(0, remain) : chunk;
-      errChunks.push(slice);
-      errBytes += slice.length;
-      if (slice.length < chunk.length) errTruncated = true;
+      if (typeof onOutput === 'function') {
+        try {
+          onOutput({ stream: 'stderr', bytes: chunk.length, totalBytes: errBytes });
+        } catch {
+          // ignore observer errors
+        }
+      }
     });
 
     if (child.stdin) {
@@ -284,12 +318,45 @@ export async function runProcess({
 
     if (timeoutSeconds && Number.isFinite(timeoutSeconds) && timeoutSeconds > 0) {
       timer = setTimeout(() => {
+        if (settled || cancelled) return;
         timedOut = true;
         killProcessTree(child);
       }, timeoutSeconds * 1000);
       if (typeof timer.unref === 'function') timer.unref();
     }
   });
+
+  return {
+    get pid() {
+      return child && typeof child.pid === 'number' ? child.pid : null;
+    },
+    resolvedPath,
+    promise,
+    cancel() {
+      if (settled) return false;
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      killProcessTree(child);
+      return true;
+    },
+    getStats() {
+      return {
+        pid: child && typeof child.pid === 'number' ? child.pid : null,
+        elapsedMs: Date.now() - startedAt,
+        stdoutBytes: outBytes,
+        stderrBytes: errBytes,
+        lastOutputAt,
+      };
+    },
+  };
+}
+
+/**
+ * Spawn a CLI process and capture stdout/stderr with timeout handling.
+ * Never rejects: spawn failures are reported via `spawnError` / `notFound`.
+ */
+export async function runProcess(options) {
+  return await startProcess(options).promise;
 }
 
 /**

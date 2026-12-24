@@ -3,8 +3,8 @@ name: agy-pilot
 description: >-
   Orchestrate external CLI coding agents (Claude Code, OpenCode, Codex, Gemini,
   Aider, Qwen or custom CLIs) through the AGY Pilot MCP tools: dispatch_task,
-  resume_task, get_config, set_config, register_custom_agent and
-  remove_custom_agent. Activate for ANY task that reads/searches/modifies files, writes code, refactors, debugs, runs
+  resume_task, wait_task, cancel_task, get_config, set_config,
+  register_custom_agent and remove_custom_agent. Activate for ANY task that reads/searches/modifies files, writes code, refactors, debugs, runs
   environment/service or test/build commands, edits docs, or performs Git write
   operations — regardless of task size. Also covers choosing which agent/model
   to route to via configuration.
@@ -16,13 +16,13 @@ description: >-
 
 **全量委派、不区分任务大小**；任何委派失败必须通知用户，严禁静默降级为总控自行执行。
 
-> 工具名说明：本插件在 Antigravity 中注册的 MCP 服务名为 `core`，实际暴露的工具名形如 `mcp_agy-pilot_core_dispatch_task`。下文统一使用工具的短名（`dispatch_task`、`resume_task`、`get_config`、`set_config`、`register_custom_agent`、`remove_custom_agent`），请按当前会话工具列表中的实际名称调用。
+> 工具名说明：本插件在 Antigravity 中注册的 MCP 服务名为 `core`，实际暴露的工具名形如 `mcp_agy-pilot_core_dispatch_task`。下文统一使用工具的短名（`dispatch_task`、`resume_task`、`wait_task`、`cancel_task`、`get_config`、`set_config`、`register_custom_agent`、`remove_custom_agent`），请按当前会话工具列表中的实际名称调用。
 
 ## 总控工具白名单与红线
 
-**允许（仅限派单、配置 / 会话查询与轻量验收）**：
+**允许（仅限派单、配置 / 会话 / 任务查询与轻量验收）**：
 
-- 调用 `get_config` 查询现状（需要可选模型时传 `includeModels: true`），调用 `dispatch_task`、`resume_task` 派单或返工，调用 `set_config` / `register_custom_agent` / `remove_custom_agent`（需用户明确要求）调整配置；
+- 调用 `get_config` 查询现状（需要可选模型时传 `includeModels: true`），调用 `dispatch_task`、`resume_task`、`wait_task`、`cancel_task` 派单、续等、取消或返工，调用 `set_config` / `register_custom_agent` / `remove_custom_agent`（需用户明确要求）调整配置；
 - 向系统临时目录或 `scratch/` 写派单简报、返工单或 Artifact；
 - 轻量只读验收：`git status -sb`、`git diff --stat`、必要时的定向 `git diff -- <file>`。
 
@@ -32,7 +32,7 @@ description: >-
 - 调用 `invoke_subagent` / `run_workflow` 替代 `agy-pilot` 执行项目调研或研发任务；
 - 通过 shell 直接执行文件修改、Git 写操作（`add/commit/merge/push/checkout/reset` 等）、依赖安装、目录移动、编译 / 测试命令或深度排障命令；
 - 自行读取 / 检索项目源码、配置或日志来包办任务；
-- 在等待执行端期间抢活、高频轮询或读取执行端私有日志（如 `~/.claude/projects/*.jsonl`）；
+- 在等待执行端期间抢活、高频短轮询（如循环传 `waitSeconds: 0`）或读取执行端私有日志（如 `~/.claude/projects/*.jsonl`）；
 - 借验收名义直接排障、改代码或代跑修改类 / 编译类 / 测试类命令。
 
 ## 核心铁律（省 Token & 防失控）
@@ -118,7 +118,22 @@ description: >-
 }
 ```
 
-可选参数：`prompt`（短任务直接传文本，与 `promptFile` 二选一）、`effort`、`extraArgs`、`timeoutSeconds`、`maxResultChars`（仅作为单次调用参数，未传使用内置默认值）、`appendSystemPrompt`（当前 Claude 使用）。
+可选参数：`prompt`（短任务直接传文本，与 `promptFile` 二选一）、`effort`、`extraArgs`、`timeoutSeconds`（单次 CLI 总超时，默认 600s）、`waitSeconds`（单次 MCP 调用最大等待窗口，默认 120s、上限 150s，安全低于 Antigravity 3 分钟 MCP 调用超时；传 `0` 可立即异步返回 `taskId`）、`maxResultChars`（仅作为单次调用参数，未传使用内置默认值）、`appendSystemPrompt`（当前 Claude 使用）。
+
+**长任务续等与取消（规避 3 分钟 MCP 超时）**：
+- `dispatch_task` 与 `resume_task` 默认单次最多等待 `waitSeconds: 120` 秒：
+  - 任务在 120 秒内结束时，直接返回完整执行报告与结构化摘要（`status: "completed"` 或 `"failed"`）。
+  - 任务超过 120 秒仍在运行时，会以 **`isError: false`、`status: "running"`、`running: true`** 干净返回，并附带 `taskId`、`elapsedMs`、`stdoutBytes`、`stderrBytes` 等运行状态。**这不是失败或超时**，严禁重复派发 `dispatch_task` 或当作失败上报！
+- 收到 `status: "running"` 后，立即调用 `wait_task` 阻塞续等（默认再等最多 120 秒，任务一结束立刻返回，不做高频忙轮询）：
+
+```json
+{
+  "taskId": "<返回的 taskId>"
+}
+```
+
+- 若 `wait_task` 仍返回 `status: "running"`，继续调用 `wait_task` 直到返回终态（`completed` / `failed` / `cancelled`）或触发总超时 `timeoutSeconds`；若确认任务卡死或不再需要，可调用 `cancel_task({ "taskId": "<taskId>" })` 终止其进程树。
+- 并行派发多个互不重叠的子任务时，可在 `dispatch_task` 中传 `waitSeconds: 0` 立即获取各自的 `taskId`，再依次 `wait_task` 回收结果。
 
 **默认引擎不可用时的结构化错误**（不会静默回退到其他引擎）：
 
@@ -136,9 +151,9 @@ description: >-
 当未显式指定 `agent` 且已配置的 `defaultAgent` 不可用时，`dispatch_task` 直接返回 `isError: true` 与该结构化错误。总控必须立即按“委派失败处理规范”通知用户，并把 `installedAgents` 与 `reason` 提供给用户决策（切换已安装引擎或安装/修复配置的引擎）；只有未设置 `defaultAgent`（零配置）时才会自动探测首个已安装引擎。
 
 **调用与等待约束**：
-- 执行可能需要数分钟；若 Antigravity 将工具调用转入后台，**直接等待完成通知，禁止轮询或 sleep**。
+- 执行可能需要数分钟；超过 120s 返回 `status: "running"` 时按上方说明调用 `wait_task({ taskId })` 阻塞续等；若 Antigravity 将工具调用转入后台，**直接等待完成通知，禁止 sleep 或高频短轮询**。
 - 若遇到权限阻塞，先按“委派失败处理规范”通知用户，仅在受控环境且**经用户明确确认后**才可改用 `mode: "full"`；不要修改真实权限声明。
-- 从返回文本的 `--- STRUCTURED JSON ---` 之后读取结构化摘要：记录 **`ok`**、`isError`、`exitCode`、`timedOut`、`sessionId`、`logFile`、`nativeSession`、`turns`、`resultTruncated`、`agent`、`model`、`error`、`subtype`。
+- 从终态返回文本的 `--- STRUCTURED JSON ---` 之后读取结构化摘要：记录 **`ok`**、`status`、`taskId`、`isError`、`exitCode`、`timedOut`、`sessionId`、`logFile`、`nativeSession`、`turns`、`resultTruncated`、`agent`、`model`、`error`、`subtype`。
 - 若 `nativeSession: false`（例如 `aider`、未配置 `resumeArgsTemplate` 的自定义 CLI 或未返回会话 ID），该引擎不支持原生续跑：`resume_task` 会报错；返工需重新 `dispatch_task` 新开会话并在简报中附带已完成改动与当前待修复项，不能伪装成续跑。
 
 ### 步骤 4：分级验收
@@ -182,7 +197,7 @@ description: >-
 
 **触发条件（任一即触发）**：
 
-- `dispatch_task` / `resume_task` 返回 `isError: true`、非 0 `exitCode` 或 `timedOut: true`；
+- `dispatch_task` / `resume_task` / `wait_task` 返回 `isError: true`、非 0 `exitCode` 或 `timedOut: true`（注意：返回 `status: "running"`、`running: true`、`isError: false` 属于正常长任务续等，不触发失败通知）；
 - 配置的默认引擎不可用（`dispatch_task` 返回 `error: "configured_default_unavailable"` 结构化错误，或 `get_config` 返回 `effective.configuredDefaultUnavailable` 非空）、鉴权 / 网络 / 配额错误；
 - 权限阻塞导致无法继续；
 - 长时间无响应或确认卡死；

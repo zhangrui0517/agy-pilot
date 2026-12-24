@@ -8,7 +8,7 @@
 
 ### 通用必检（所有级别均执行）
 
-1. **检查结构化摘要**：确认 `ok` / `isError` / `exitCode` / `timedOut` 正常结束，记录 `agent`、`sessionId`、`logFile`、`nativeSession`。若 `isError: true`、`exitCode` 非 0、`timedOut: true` 或配置的默认引擎不可用（`error: "configured_default_unavailable"` 结构化错误，含 `configuredDefaultUnavailable`、`reason`、`installedAgents`、`message`，不会静默回退），立即按“委派失败与 2 轮熔断强制通知”处理，不进入验收；需要定位原因时仅定向读取工具返回的 `error` 与 `logFile` 中的 `stderr` 片段，不整文件灌入上下文。
+1. **检查结构化摘要**：若 `dispatch_task` / `resume_task` / `wait_task` 返回 `status: "running"`（`isError: false`），先继续调用 `wait_task({ taskId })` 等到终态再进入验收。终态时确认 `ok` / `isError` / `exitCode` / `timedOut` 正常结束，记录 `agent`、`taskId`、`sessionId`、`logFile`、`nativeSession`。若 `isError: true`、`exitCode` 非 0、`timedOut: true` 或配置的默认引擎不可用（`error: "configured_default_unavailable"` 结构化错误，含 `configuredDefaultUnavailable`、`reason`、`installedAgents`、`message`，不会静默回退），立即按“委派失败与 2 轮熔断强制通知”处理，不进入验收；需要定位原因时仅定向读取工具返回的 `error` 与 `logFile` 中的 `stderr` 片段，不整文件灌入上下文。
 2. **越界与卫生检查**：在项目目录执行 `git status -sb; git diff --stat`，核对：
    - 变更文件是否全部落在简报“允许修改”范围内；
    - 是否意外生成垃圾文件、临时日志或锁文件误改；

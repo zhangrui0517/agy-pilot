@@ -36,7 +36,7 @@ test('MCP stdio: initialize echo, ping, tools/list, protocol errors and stdout p
   assert.equal(init.result.protocolVersion, '2025-06-18');
   assert.deepEqual(init.result.capabilities, { tools: { listChanged: false } });
   assert.equal(init.result.serverInfo.name, 'agy-pilot');
-  assert.equal(init.result.serverInfo.version, '0.2.0');
+  assert.equal(init.result.serverInfo.version, '0.3.0');
   assert.equal(typeof init.result.instructions, 'string');
 
   const ping = await server.request('ping');
@@ -51,12 +51,14 @@ test('MCP stdio: initialize echo, ping, tools/list, protocol errors and stdout p
   const list = await server.request('tools/list');
   const names = list.result.tools.map((t) => t.name).sort();
   assert.deepEqual(names, [
+    'cancel_task',
     'dispatch_task',
     'get_config',
     'register_custom_agent',
     'remove_custom_agent',
     'resume_task',
     'set_config',
+    'wait_task',
   ]);
   for (const tool of list.result.tools) {
     assert.equal(typeof tool.description, 'string');
@@ -352,5 +354,196 @@ test('MCP stdio: get_config supports includeModels with deduped effective payloa
   assert.match(badFlag.text, /includeModels/);
 
   const closed = await server.close();
+  assert.equal(closed.parseErrors.length, 0);
+});
+
+test('MCP stdio: long tasks return running with taskId and complete via wait_task / cancel_task', async () => {
+  const dataDir = makeTempDir('agy-pilot-mcp-long-');
+  const workDir = makeTempDir('agy-pilot-mcp-long-work-');
+  const server = startMcpServer({ dataDir });
+  await initialize(server);
+
+  const reg = await server.callTool('register_custom_agent', {
+    id: 'slow-mock',
+    name: 'Slow Mock',
+    command: process.execPath,
+    argsTemplate: [MOCK_CLI, '--format', 'json', '--sleep', '600', '--prefix', 'SLOW:'],
+    resumeArgsTemplate: [
+      MOCK_CLI,
+      '--format',
+      'json',
+      '--sleep',
+      '500',
+      '--resume',
+      '{{sessionId}}',
+      '--prefix',
+      'SLOW-RESUME:',
+    ],
+    inputMode: 'stdin',
+    outputFormat: 'json',
+    resultField: 'result',
+    sessionIdField: 'meta.sessionId',
+    setAsDefault: true,
+  });
+  assert.equal(reg.isError, false, reg.text);
+
+  // 1) dispatch_task exceeds waitSeconds -> returns running cleanly (not an error)
+  const first = await server.callTool('dispatch_task', {
+    workDir,
+    prompt: 'long job',
+    waitSeconds: 0.1,
+  });
+  assert.equal(first.isError, false, first.text);
+  assert.match(first.text, /=== AGY_PILOT_RUNNING ===/);
+  const running = extractSummary(first.text);
+  assert.equal(running.status, 'running');
+  assert.equal(running.running, true);
+  assert.equal(running.isError, false);
+  assert.ok(running.taskId && running.taskId.startsWith('task-'));
+
+  // 2) wait_task({ waitSeconds: 0 }) checks status without blocking
+  const peek = await server.callTool('wait_task', { taskId: running.taskId, waitSeconds: 0 });
+  assert.equal(peek.isError, false, peek.text);
+  const peekSummary = extractSummary(peek.text);
+  assert.equal(peekSummary.taskId, running.taskId);
+
+  // 3) wait_task finishes and returns full summary + sessionId
+  const done = await server.callTool('wait_task', { taskId: running.taskId, waitSeconds: 10 });
+  assert.equal(done.isError, false, done.text);
+  const s1 = extractSummary(done.text);
+  assert.equal(s1.ok, true);
+  assert.equal(s1.status, 'completed');
+  assert.equal(s1.running, false);
+  assert.equal(s1.taskId, running.taskId);
+  assert.equal(s1.nativeSession, true);
+  assert.ok(s1.result.startsWith('SLOW:long job||meta='), s1.result);
+  assert.ok(fs.existsSync(s1.logFile));
+
+  // 4) resume_task with waitSeconds: 0 returns running immediately, then wait_task collects it
+  const resumedRunning = await server.callTool('resume_task', {
+    sessionId: s1.sessionId,
+    prompt: 'rework step',
+    waitSeconds: 0,
+  });
+  assert.equal(resumedRunning.isError, false, resumedRunning.text);
+  const rSnap = extractSummary(resumedRunning.text);
+  assert.equal(rSnap.status, 'running');
+  assert.equal(rSnap.resumed, true);
+
+  const resumedDone = await server.callTool('wait_task', { taskId: rSnap.taskId, waitSeconds: 10 });
+  assert.equal(resumedDone.isError, false, resumedDone.text);
+  const s2 = extractSummary(resumedDone.text);
+  assert.equal(s2.ok, true);
+  assert.equal(s2.resumed, true);
+  assert.equal(s2.turns, 2);
+  assert.equal(s2.sessionId, s1.sessionId);
+  assert.ok(s2.result.startsWith('SLOW-RESUME:rework step||meta='), s2.result);
+
+  // 5) cancel_task terminates a very slow task cleanly
+  await server.callTool('register_custom_agent', {
+    id: 'very-slow',
+    command: process.execPath,
+    argsTemplate: [MOCK_CLI, '--format', 'json', '--sleep', '15000'],
+    inputMode: 'stdin',
+    outputFormat: 'json',
+  });
+  const startedSlow = await server.callTool('dispatch_task', {
+    workDir,
+    agent: 'very-slow',
+    prompt: 'cancel me',
+    waitSeconds: 0,
+  });
+  assert.equal(startedSlow.isError, false, startedSlow.text);
+  const slowSnap = extractSummary(startedSlow.text);
+  assert.equal(slowSnap.status, 'running');
+
+  const cancelled = await server.callTool('cancel_task', { taskId: slowSnap.taskId });
+  assert.equal(cancelled.isError, false, cancelled.text);
+  const cancelSummary = extractSummary(cancelled.text);
+  assert.equal(cancelSummary.status, 'cancelled');
+  assert.equal(cancelSummary.cancelled, true);
+  assert.equal(cancelSummary.ok, false);
+  assert.equal(cancelSummary.taskId, slowSnap.taskId);
+
+  // 6) waitSeconds bounds validation
+  const tooHigh = await server.callTool('dispatch_task', {
+    workDir,
+    prompt: 'bad wait',
+    waitSeconds: 180,
+  });
+  assert.equal(tooHigh.isError, true);
+  assert.match(tooHigh.text, /waitSeconds.*150/i);
+
+  const negative = await server.callTool('wait_task', {
+    taskId: s1.taskId,
+    waitSeconds: -1,
+  });
+  assert.equal(negative.isError, true);
+  assert.match(negative.text, /waitSeconds/i);
+
+  const missingTask = await server.callTool('wait_task', { taskId: 'task-does-not-exist' });
+  assert.equal(missingTask.isError, true);
+  assert.match(missingTask.text, /not found/i);
+
+  const closed = await server.close();
+  assert.equal(closed.code, 0);
+  assert.equal(closed.parseErrors.length, 0);
+});
+
+test('MCP stdio: notifications/cancelled aborts wait_task without killing background worker', async () => {
+  const dataDir = makeTempDir('agy-pilot-mcp-cancel-');
+  const workDir = makeTempDir('agy-pilot-mcp-cancel-work-');
+  const server = startMcpServer({ dataDir });
+  await initialize(server);
+
+  await server.callTool('register_custom_agent', {
+    id: 'bg-mock',
+    command: process.execPath,
+    argsTemplate: [MOCK_CLI, '--format', 'json', '--sleep', '600', '--prefix', 'BG:'],
+    inputMode: 'stdin',
+    outputFormat: 'json',
+    resultField: 'result',
+    sessionIdField: 'meta.sessionId',
+    setAsDefault: true,
+  });
+
+  const started = await server.callTool('dispatch_task', {
+    workDir,
+    prompt: 'keep running after cancel notification',
+    waitSeconds: 0,
+  });
+  const snap = extractSummary(started.text);
+  assert.equal(snap.status, 'running');
+
+  // Send a raw tools/call for wait_task with explicit id, then cancel that RPC id.
+  const waitReqId = 9999;
+  server.sendRaw(
+    JSON.stringify({
+      jsonrpc: '2.0',
+      id: waitReqId,
+      method: 'tools/call',
+      params: { name: 'wait_task', arguments: { taskId: snap.taskId, waitSeconds: 10 } },
+    })
+  );
+  await sleep(60);
+  server.notify('notifications/cancelled', { requestId: waitReqId, reason: 'client timeout' });
+
+  // Worker must still finish cleanly and be retrievable via a fresh wait_task call.
+  const recovered = await server.callTool('wait_task', { taskId: snap.taskId, waitSeconds: 10 });
+  assert.equal(recovered.isError, false, recovered.text);
+  const done = extractSummary(recovered.text);
+  assert.equal(done.ok, true);
+  assert.equal(done.status, 'completed');
+  assert.ok(done.result.startsWith('BG:keep running after cancel notification||meta='), done.result);
+
+  // Cancelled request must not have emitted an unsolicited response.
+  assert.equal(
+    server.messages.some((m) => m.id === waitReqId),
+    false,
+    `cancelled request should not receive a response: ${JSON.stringify(server.messages)}`
+  );
+
+  const closed = await server.close();
+  assert.equal(closed.code, 0);
   assert.equal(closed.parseErrors.length, 0);
 });

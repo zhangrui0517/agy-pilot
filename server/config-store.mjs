@@ -10,6 +10,8 @@ export const VALID_INPUT_MODES = ['stdin', 'arg', 'file'];
 export const VALID_OUTPUT_FORMATS = ['text', 'json', 'jsonl'];
 export const DEFAULT_TIMEOUT_SECONDS = 600;
 export const DEFAULT_MAX_RESULT_CHARS = 12000;
+export const DEFAULT_WAIT_SECONDS = 120;
+export const MAX_WAIT_SECONDS = 150;
 
 export function resolveDataDir(explicit) {
   const flagValue = typeof explicit === 'string' && explicit.trim() ? explicit.trim() : '';
@@ -81,6 +83,19 @@ export function normalizePositiveNumber(value, { fallback, field, max = Infinity
 
 export function normalizeTimeoutSeconds(value, { fallback = DEFAULT_TIMEOUT_SECONDS } = {}) {
   return normalizePositiveNumber(value, { fallback, field: 'timeoutSeconds', max: 86400 });
+}
+
+export function normalizeWaitSeconds(value, { fallback = DEFAULT_WAIT_SECONDS } = {}) {
+  if (value === undefined || value === null || value === '') {
+    return fallback;
+  }
+  const n = typeof value === 'string' ? Number(value) : value;
+  if (typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n > MAX_WAIT_SECONDS) {
+    throw new Error(
+      `"waitSeconds" must be a number between 0 and ${MAX_WAIT_SECONDS} (capped below Antigravity's 180s MCP call timeout; use wait_task to continue waiting for longer tasks).`
+    );
+  }
+  return n;
 }
 
 function expectNonEmptyString(value, field) {

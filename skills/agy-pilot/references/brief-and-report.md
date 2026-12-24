@@ -125,7 +125,8 @@
 
 ## 总控侧读取回传的约定
 
-1. `dispatch_task` / `resume_task` 返回文本包含 `--- RESULT ---`（执行端报告，超过单次调用参数 `maxResultChars`（未传时为内置默认值）会截断并指向完整日志）与 `--- STRUCTURED JSON ---`（结构化摘要）。
-2. 总控只解析结构化摘要（`ok`、`isError`、`exitCode`、`timedOut`、`sessionId`、`nativeSession`、`turns`、`logFile`、`resultTruncated`、`agent`、`model`、`error`、`subtype`）与报告正文；需要排查失败原因时再定向读取 `logFile` 中的 `error` / `stderr` 字段，不整文件灌入上下文。
-3. 若报告缺少“自验结果”或状态为“阻塞/部分完成”，按验收规则通过 `resume_task` 打回执行端核实补跑或返工，总控不代跑修改类 / 编译类 / 测试类命令。
-4. 若工具返回 `isError: true`、非 0 `exitCode`、`timedOut: true`，或配置的默认引擎不可用（`dispatch_task` 返回 `isError: true`、`error: "configured_default_unavailable"` 结构化错误，含 `configuredDefaultUnavailable`、`reason`、`installedAgents`、`message`，不会静默回退），立即按“委派失败与 2 轮熔断强制通知”停止任务链并向用户通知（附 `installedAgents` 供用户决策），不得静默降级或自行接管。
+1. `dispatch_task` / `resume_task` / `wait_task` 若在单次等待窗口（默认 120s）内未完成，会返回 `=== AGY_PILOT_RUNNING ===`（`status: "running"`、`running: true`、`isError: false`、`taskId`）；总控应直接调用 `wait_task({ taskId })` 阻塞续等，直至收到终态报告（`--- RESULT ---` 与 `--- STRUCTURED JSON ---`）。
+2. 终态返回超过单次调用参数 `maxResultChars`（未传时为内置默认值）会截断并指向完整日志。
+3. 总控只解析结构化摘要（`ok`、`status`、`taskId`、`isError`、`exitCode`、`timedOut`、`sessionId`、`nativeSession`、`turns`、`logFile`、`resultTruncated`、`agent`、`model`、`error`、`subtype`）与报告正文；需要排查失败原因时再定向读取 `logFile` 中的 `error` / `stderr` 字段，不整文件灌入上下文。
+4. 若报告缺少“自验结果”或状态为“阻塞/部分完成”，按验收规则通过 `resume_task` 打回执行端核实补跑或返工，总控不代跑修改类 / 编译类 / 测试类命令。
+5. 若工具返回 `isError: true`、非 0 `exitCode`、`timedOut: true`，或配置的默认引擎不可用（`dispatch_task` 返回 `isError: true`、`error: "configured_default_unavailable"` 结构化错误，含 `configuredDefaultUnavailable`、`reason`、`installedAgents`、`message`，不会静默回退），立即按“委派失败与 2 轮熔断强制通知”停止任务链并向用户通知（附 `installedAgents` 供用户决策），不得静默降级或自行接管。

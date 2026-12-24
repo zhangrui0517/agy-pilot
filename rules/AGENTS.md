@@ -18,7 +18,7 @@
 - 只要不确定是否需要委派，**默认必须委派**。
 - **唯一非委派边界**：
   - 零文件读取、零命令执行的纯概念 / 对话问答；
-  - 总控派单与配置 / 会话查询（`get_config`、`set_config`、`register_custom_agent`、`remove_custom_agent`、`dispatch_task`、`resume_task` 等，以及向系统临时目录 / `scratch/` 写派单简报、返工单或 Artifact）；
+  - 总控派单与配置 / 会话 / 任务查询（`get_config`、`set_config`、`register_custom_agent`、`remove_custom_agent`、`dispatch_task`、`resume_task`、`wait_task`、`cancel_task` 等，以及向系统临时目录 / `scratch/` 写派单简报、返工单或 Artifact）；
   - 轻量只读验收（`git status -sb`、`git diff --stat`、必要时的定向 `git diff -- <file>`）。
 
 ## 3. 总控工具红线
@@ -28,13 +28,13 @@
 - 禁止通过 shell 直接执行文件修改、Git 写操作（`add/commit/merge/push/checkout/reset` 等）、依赖安装、目录移动、编译 / 测试命令或深度排障命令。
 - 禁止自行读取 / 检索项目源码、配置或日志来包办任务。
 - 禁止借验收名义直接排障、改代码或代跑修改类 / 编译类命令。
-- 禁止在等待执行端期间抢活、高频轮询或读取执行端私有日志（如 `~/.claude/projects/*.jsonl`）；需要排查失败时仅定向读取工具返回的 `logFile` 中的错误段。
+- 禁止在等待执行端期间抢活、高频短轮询（例如连续用 `waitSeconds: 0` 忙轮询 `wait_task`）或读取执行端私有日志（如 `~/.claude/projects/*.jsonl`）；当长任务超过单次等待窗口（默认 120s）返回 `status: "running"` 与 `taskId` 时，应调用 `wait_task({ taskId })` 阻塞续等；需要排查失败时仅定向读取工具返回的 `logFile` 中的错误段。
 
 ## 4. 委派失败与 2 轮熔断强制通知（严禁静默降级）
 
 **触发条件（任一即触发）**：
 
-- `dispatch_task` / `resume_task` 返回 `isError: true`、非 0 `exitCode` 或 `timedOut: true`；
+- `dispatch_task` / `resume_task` / `wait_task` 返回 `isError: true`、非 0 `exitCode` 或 `timedOut: true`（注意：长任务在单次等待窗口到达后返回 `status: "running"`、`running: true`、`isError: false` 与 `taskId` **属于正常续等信号，不是失败**，总控必须调用 `wait_task({ taskId })` 继续等待，严禁当作超时失败或重复 `dispatch_task`）；
 - 配置的默认引擎不可用（`dispatch_task` 直接返回 `isError: true`、`error: "configured_default_unavailable"` 的结构化错误，不会静默回退；含 `get_config` 返回的 `effective.configuredDefaultUnavailable` 非空）、鉴权 / 网络 / 配额错误；
 - 权限阻塞导致无法继续；
 - 长时间无响应或确认卡死；

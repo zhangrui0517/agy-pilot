@@ -83,7 +83,7 @@ agy plugin install https://github.com/zhangrui0517/agy-pilot
    ```
    若该设备是通过本地目录挂载或手工写入 `plugins.json` 安装的，则在对应本地仓库执行 `git pull` 后重装 / 重启 Antigravity。
 3. **配置与会话数据的存储位置**：用户配置与会话数据保存在独立数据目录 `${PLUGIN_DATA}`（默认 `~/.gemini/config/agy-pilot-data/`，包含 `config.json`、`sessions.json` 与 `logs/`），与插件安装目录分离。但不同版本 `agy` CLI 的 `uninstall` 行为可能存在差异，为稳妥起见，建议在执行 `uninstall` 前先备份该目录下的 `config.json`。
-4. 重启或新开 Antigravity 会话后，执行 `agy plugin list` 核对版本号（例如 `0.3.0`），确认新版本已生效。
+4. 重启或新开 Antigravity 会话后，执行 `agy plugin list` 核对版本号（例如 `0.4.0`），确认新版本已生效。
 5. 若某些设备曾手工配置过 `~/.gemini/config/AGENTS.md` 的旧版委派规则：由于全局目录优先级高于插件自带规则，请清理或停用旧规则，以免与插件规则冲突。
 
 ## License

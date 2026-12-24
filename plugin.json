@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-pilot",
   "displayName": "AGY Pilot",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "AGY Pilot routes coding tasks from Antigravity to external CLI agents (Claude, OpenCode, Codex, Gemini, Aider, Qwen or custom CLIs) with briefs, session reuse and review.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

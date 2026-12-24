@@ -13,7 +13,7 @@ function isPlainObject(v) {
  */
 export function createMcpServer({
   name = 'agy-pilot',
-  version = '0.3.0',
+  version = '0.4.0',
   definitions = [],
   callTool,
   onClose,

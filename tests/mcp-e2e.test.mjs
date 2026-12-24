@@ -56,7 +56,7 @@ test('MCP stdio: initialize echo, ping, tools/list, protocol errors and stdout p
   assert.equal(init.result.protocolVersion, '2025-06-18');
   assert.deepEqual(init.result.capabilities, { tools: { listChanged: false } });
   assert.equal(init.result.serverInfo.name, 'agy-pilot');
-  assert.equal(init.result.serverInfo.version, '0.3.0');
+  assert.equal(init.result.serverInfo.version, '0.4.0');
   assert.equal(typeof init.result.instructions, 'string');
 
   const ping = await server.request('ping');

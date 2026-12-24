@@ -32,9 +32,9 @@ function parseCliArgs(argv) {
 function readPluginVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'plugin.json'), 'utf8'));
-    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.3.0';
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.4.0';
   } catch {
-    return '0.3.0';
+    return '0.4.0';
   }
 }
 

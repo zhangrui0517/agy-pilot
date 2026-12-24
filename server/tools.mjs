@@ -598,7 +598,7 @@ function formatRunningText(snapshot) {
 
 export function createToolExecutor({
   dataDir,
-  version = '0.3.0',
+  version = '0.4.0',
   name = 'agy-pilot',
   progressIntervalMs,
 } = {}) {

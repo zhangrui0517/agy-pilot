@@ -33,7 +33,7 @@ test('normalizeWaitSeconds validates bounds and defaults', () => {
 test('task manager emits progress heartbeats, supports maxResultChars override and idempotent cancel', async () => {
   const dataDir = makeTempDir('agy-pilot-tm-');
   const workDir = makeTempDir('agy-pilot-tm-work-');
-  const exec = createToolExecutor({ dataDir, version: '0.3.0', progressIntervalMs: 40 });
+  const exec = createToolExecutor({ dataDir, version: '0.4.0', progressIntervalMs: 40 });
 
   const reg = await exec.callTool('register_custom_agent', {
     id: 'tm-mock',
@@ -122,7 +122,7 @@ test('task manager recovers orphaned running task from a previous server process
     'utf8'
   );
 
-  const exec = createToolExecutor({ dataDir, version: '0.3.0' });
+  const exec = createToolExecutor({ dataDir, version: '0.4.0' });
   const res = await exec.callTool('wait_task', { taskId: 'task-orphan-1234' });
   assert.equal(res.isError, true, res.content[0].text);
   const summary = extractSummary(res.content[0].text);
@@ -162,7 +162,7 @@ test('normalizePathForCompare handles Windows case and slash differences', () =>
 test('task records persist briefTitle, createdAt and lightweight summary; listTasks merges live and history', async () => {
   const dataDir = makeTempDir('agy-pilot-tm-persist-');
   const workDir = makeTempDir('agy-pilot-tm-persist-work-');
-  const exec = createToolExecutor({ dataDir, version: '0.3.0' });
+  const exec = createToolExecutor({ dataDir, version: '0.4.0' });
 
   const reg = await exec.callTool('register_custom_agent', {
     id: 'tm-persist',
@@ -309,7 +309,7 @@ test('task records persist briefTitle, createdAt and lightweight summary; listTa
 test('unlimited timeout by default: snapshots, running text and progress omit totals; explicit 0 overrides positive config', async () => {
   const dataDir = makeTempDir('agy-pilot-tm-unlim-');
   const workDir = makeTempDir('agy-pilot-tm-unlim-work-');
-  const exec = createToolExecutor({ dataDir, version: '0.3.0', progressIntervalMs: 30 });
+  const exec = createToolExecutor({ dataDir, version: '0.4.0', progressIntervalMs: 30 });
 
   const reg = await exec.callTool('register_custom_agent', {
     id: 'tm-unlim',

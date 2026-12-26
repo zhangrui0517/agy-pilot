@@ -162,3 +162,164 @@ export function toErrorMessage(err) {
     return String(err);
   }
 }
+
+/**
+ * Incremental NDJSON line splitter. Buffers partial lines across chunks,
+ * strips trailing `\r` (CRLF input), and flushes a trailing unterminated line.
+ */
+export function createLineBuffer(onLine) {
+  let buffer = '';
+  const emit = (line) => {
+    const cleaned = line.endsWith('\r') ? line.slice(0, -1) : line;
+    if (typeof onLine === 'function') onLine(cleaned);
+  };
+  return {
+    push(chunk) {
+      if (chunk === null || chunk === undefined) return;
+      const text =
+        typeof chunk === 'string'
+          ? chunk
+          : Buffer.isBuffer(chunk)
+            ? chunk.toString('utf8')
+            : String(chunk);
+      if (!text) return;
+      buffer += text;
+      let idx = buffer.indexOf('\n');
+      while (idx >= 0) {
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        emit(line);
+        idx = buffer.indexOf('\n');
+      }
+    },
+    flush() {
+      if (!buffer.length) return;
+      const rest = buffer;
+      buffer = '';
+      emit(rest);
+    },
+    pending() {
+      return buffer;
+    },
+  };
+}
+
+const MAX_ACTION_LABEL = 72;
+
+function truncateLabel(text, max) {
+  const flattened = String(text ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const limit = Number.isFinite(max) && max > 0 ? Math.floor(max) : MAX_ACTION_LABEL;
+  if (flattened.length <= limit) return flattened;
+  if (limit <= 1) return '…';
+  return `${flattened.slice(0, limit - 1).trimEnd()}…`;
+}
+
+function inputField(input, keys) {
+  if (!input || typeof input !== 'object') return '';
+  for (const key of keys) {
+    const value = input[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  }
+  return '';
+}
+
+function shortPathLabel(rawPath) {
+  const cleaned = String(rawPath ?? '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '');
+  if (!cleaned) return '';
+  const parts = cleaned.split('/').filter((p) => p && p !== '.');
+  if (!parts.length) return cleaned;
+  if (parts.length === 1) return parts[0];
+  return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+}
+
+const READ_TOOLS = new Set(['read', 'view', 'read_file', 'readfile', 'view_file', 'open_file', 'cat']);
+const EDIT_TOOLS = new Set([
+  'edit',
+  'write',
+  'multiedit',
+  'multi_edit',
+  'edit_file',
+  'write_file',
+  'create_file',
+  'replace',
+  'apply_patch',
+  'str_replace_editor',
+]);
+const SHELL_TOOLS = new Set([
+  'bash',
+  'run_command',
+  'shell',
+  'exec',
+  'execute',
+  'run_shell_command',
+  'terminal',
+]);
+const SEARCH_TOOLS = new Set([
+  'grep',
+  'glob',
+  'search',
+  'find',
+  'search_files',
+  'file_search',
+  'grep_search',
+  'ripgrep',
+  'rg',
+]);
+const PATH_FIELDS = ['file_path', 'filePath', 'path', 'file', 'filename', 'target_file'];
+const DETAIL_FIELDS = [
+  'description',
+  'file_path',
+  'filePath',
+  'path',
+  'command',
+  'pattern',
+  'query',
+  'url',
+  'prompt',
+  'task',
+];
+
+/**
+ * Compact, human-readable single-line label for a tool invocation (≤ 72 chars).
+ */
+export function formatActionLabel(toolName, input) {
+  const rawName = typeof toolName === 'string' ? toolName.trim() : String(toolName ?? '').trim();
+  const name = rawName || 'action';
+  const lower = name.toLowerCase();
+  const obj = input && typeof input === 'object' ? input : {};
+  const stringInput = typeof input === 'string' ? input.trim() : '';
+  const make = (text) => truncateLabel(text, MAX_ACTION_LABEL);
+
+  if (READ_TOOLS.has(lower)) {
+    const p = inputField(obj, PATH_FIELDS) || stringInput;
+    return make(p ? `Read ${shortPathLabel(p)}` : 'Read');
+  }
+  if (EDIT_TOOLS.has(lower)) {
+    const p = inputField(obj, PATH_FIELDS) || stringInput;
+    return make(p ? `Edit ${shortPathLabel(p)}` : 'Edit');
+  }
+  if (SHELL_TOOLS.has(lower)) {
+    const cmd =
+      inputField(obj, ['command', 'cmd', 'script', 'command_line', 'commandLine']) || stringInput;
+    return make(cmd ? `Bash ${truncateLabel(cmd, 45)}` : 'Bash');
+  }
+  if (SEARCH_TOOLS.has(lower)) {
+    const pattern =
+      inputField(obj, ['pattern', 'query', 'regex', 'glob', 'path', 'search', 'text']) ||
+      stringInput;
+    return make(pattern ? `Search ${truncateLabel(pattern, 40)}` : 'Search');
+  }
+  const detail = inputField(obj, DETAIL_FIELDS) || stringInput;
+  if (detail) {
+    const room = Math.max(1, MAX_ACTION_LABEL - name.length - 1);
+    return make(`${name} ${truncateLabel(detail, room)}`);
+  }
+  return make(name);
+}

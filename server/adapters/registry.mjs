@@ -165,6 +165,7 @@ export async function probeAdapter(adapter, config, { includeModels = false } = 
       supportsSessionResume: Boolean(adapter.supportsSessionResume),
       supportsWorktree: Boolean(adapter.supportsWorktree),
       supportsReadonly: adapter.supportsReadonly !== false,
+      supportsStreaming: Boolean(adapter.supportsStreaming ?? adapter.capabilities?.supportsStreaming),
     },
     models: [],
   };

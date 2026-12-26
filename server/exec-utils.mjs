@@ -267,6 +267,7 @@ export function startProcess({
 
     child.stdout?.on('data', (chunk) => {
       lastOutputAt = Date.now();
+      let captured = null;
       if (outBytes >= maxOutputBytes) {
         outTruncated = true;
       } else {
@@ -274,11 +275,12 @@ export function startProcess({
         const slice = chunk.length > remain ? chunk.subarray(0, remain) : chunk;
         outChunks.push(slice);
         outBytes += slice.length;
+        captured = slice;
         if (slice.length < chunk.length) outTruncated = true;
       }
       if (typeof onOutput === 'function') {
         try {
-          onOutput({ stream: 'stdout', bytes: chunk.length, totalBytes: outBytes });
+          onOutput({ stream: 'stdout', bytes: chunk.length, totalBytes: outBytes, chunk: captured });
         } catch {
           // ignore observer errors
         }
@@ -286,6 +288,7 @@ export function startProcess({
     });
     child.stderr?.on('data', (chunk) => {
       lastOutputAt = Date.now();
+      let captured = null;
       if (errBytes >= maxOutputBytes) {
         errTruncated = true;
       } else {
@@ -293,11 +296,12 @@ export function startProcess({
         const slice = chunk.length > remain ? chunk.subarray(0, remain) : chunk;
         errChunks.push(slice);
         errBytes += slice.length;
+        captured = slice;
         if (slice.length < chunk.length) errTruncated = true;
       }
       if (typeof onOutput === 'function') {
         try {
-          onOutput({ stream: 'stderr', bytes: chunk.length, totalBytes: errBytes });
+          onOutput({ stream: 'stderr', bytes: chunk.length, totalBytes: errBytes, chunk: captured });
         } catch {
           // ignore observer errors
         }
@@ -372,6 +376,293 @@ export async function runCapture(command, args = [], { timeoutSeconds = 8, cwd }
     timedOut: run.timedOut,
     spawnError: run.spawnError,
   };
+}
+
+/**
+ * Cross-platform process liveness probe for a positive integer PID.
+ * Invalid or non-positive PIDs return false. `EPERM` means the process exists
+ * but belongs to another user, so it still counts as alive.
+ */
+export function isProcessAlive(pid) {
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+const MAX_ACTIVE_CHILDREN = 6;
+
+/**
+ * Parse a POSIX `ps` TIME value (`[[dd-]hh:]mm:ss[.ss]`) into integer millis.
+ */
+export function parseCpuTimeToMs(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) return 0;
+  let rest = text;
+  let days = 0;
+  const dashIdx = rest.indexOf('-');
+  if (dashIdx > 0) {
+    days = Number(rest.slice(0, dashIdx)) || 0;
+    rest = rest.slice(dashIdx + 1);
+  }
+  const parts = rest.split(':').map((p) => Number(p));
+  if (!parts.length || parts.some((n) => !Number.isFinite(n))) return 0;
+  let seconds = 0;
+  if (parts.length === 1) seconds = parts[0];
+  else if (parts.length === 2) seconds = parts[0] * 60 + parts[1];
+  else if (parts.length === 3) seconds = parts[0] * 3600 + parts[1] * 60 + parts[2];
+  else return 0;
+  return Math.max(0, Math.round((days * 86400 + seconds) * 1000));
+}
+
+/**
+ * Pure process-tree aggregation over normalized rows:
+ * `{ pid, ppid, name, cpuTimeMs, memoryBytes }`.
+ * Walks all descendants of `rootPid` (excluding the root itself from child lists)
+ * and sums CPU time / memory for the root plus every reachable descendant.
+ */
+export function buildProcessTreeStats(rootPid, rows) {
+  const root = Number(rootPid);
+  const result = {
+    pid: root,
+    rootFound: false,
+    childPids: [],
+    childCount: 0,
+    activeChildren: [],
+    cpuTimeMs: 0,
+    memoryBytes: 0,
+  };
+  if (!Number.isInteger(root) || root <= 0 || !Array.isArray(rows)) return result;
+
+  const byPid = new Map();
+  const childrenByPpid = new Map();
+  for (const raw of rows) {
+    if (!raw || typeof raw !== 'object') continue;
+    const pid = Number(raw.pid);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    const ppidNum = Number(raw.ppid);
+    const row = {
+      pid,
+      ppid: Number.isInteger(ppidNum) ? ppidNum : 0,
+      name: typeof raw.name === 'string' ? raw.name.trim() : '',
+      cpuTimeMs: Number.isFinite(Number(raw.cpuTimeMs)) ? Math.max(0, Number(raw.cpuTimeMs)) : 0,
+      memoryBytes: Number.isFinite(Number(raw.memoryBytes)) ? Math.max(0, Number(raw.memoryBytes)) : 0,
+    };
+    byPid.set(pid, row);
+    if (!childrenByPpid.has(row.ppid)) childrenByPpid.set(row.ppid, []);
+    childrenByPpid.get(row.ppid).push(pid);
+  }
+
+  const rootRow = byPid.get(root);
+  result.rootFound = Boolean(rootRow);
+  let cpuMs = rootRow ? rootRow.cpuTimeMs : 0;
+  let memoryBytes = rootRow ? rootRow.memoryBytes : 0;
+  const names = [];
+  const seenNames = new Set();
+
+  const visited = new Set([root]);
+  const queue = [root];
+  let head = 0;
+  while (head < queue.length) {
+    const current = queue[head++];
+    const kids = childrenByPpid.get(current) || [];
+    for (const kid of kids) {
+      if (visited.has(kid)) continue;
+      visited.add(kid);
+      queue.push(kid);
+      result.childPids.push(kid);
+      const row = byPid.get(kid);
+      if (!row) continue;
+      cpuMs += row.cpuTimeMs;
+      memoryBytes += row.memoryBytes;
+      if (row.name) {
+        const key = row.name.toLowerCase();
+        if (!seenNames.has(key)) {
+          seenNames.add(key);
+          names.push(row.name);
+        }
+      }
+    }
+  }
+
+  result.childCount = result.childPids.length;
+  result.activeChildren = names.slice(0, MAX_ACTIVE_CHILDREN);
+  result.cpuTimeMs = Math.round(cpuMs);
+  result.memoryBytes = Math.round(memoryBytes);
+  return result;
+}
+
+function normalizeWindowsProcessRow(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const pid = Number(raw.ProcessId);
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  const ppid = Number(raw.ParentProcessId);
+  // KernelModeTime / UserModeTime are in 100-nanosecond ticks.
+  const ticks = (Number(raw.KernelModeTime) || 0) + (Number(raw.UserModeTime) || 0);
+  return {
+    pid,
+    ppid: Number.isInteger(ppid) ? ppid : 0,
+    name: typeof raw.Name === 'string' ? raw.Name : '',
+    cpuTimeMs: Math.max(0, Math.round(ticks / 10000)),
+    memoryBytes: Math.max(0, Number(raw.WorkingSetSize) || 0),
+  };
+}
+
+function parsePosixProcessRows(stdout) {
+  const rows = [];
+  for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = line.match(/^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/);
+    if (!match) continue;
+    rows.push({
+      pid: Number(match[1]),
+      ppid: Number(match[2]),
+      name: match[5].trim(),
+      cpuTimeMs: parseCpuTimeToMs(match[4]),
+      memoryBytes: Math.max(0, Number(match[3]) || 0) * 1024,
+    });
+  }
+  return rows;
+}
+
+async function probeWindowsProcessRows(timeoutMs) {
+  const script =
+    "$ErrorActionPreference='SilentlyContinue'; " +
+    'Get-CimInstance Win32_Process | ' +
+    'Select-Object ProcessId,ParentProcessId,Name,KernelModeTime,UserModeTime,WorkingSetSize | ' +
+    'ConvertTo-Json -Compress';
+  const command = findExecutable('powershell.exe') || findExecutable('powershell') || 'powershell.exe';
+  const handle = startProcess({
+    command,
+    args: ['-NoProfile', '-NonInteractive', '-Command', script],
+    stdin: '',
+    timeoutSeconds: Math.max(0.05, timeoutMs / 1000),
+  });
+  const probePid = handle.pid;
+  const res = await handle.promise;
+  if (res.timedOut || res.spawnError || res.exitCode !== 0) return null;
+  const text = (res.stdout || '').trim();
+  if (!text) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  const list = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
+  const rows = [];
+  for (const raw of list) {
+    const row = normalizeWindowsProcessRow(raw);
+    if (!row) continue;
+    if (probePid && row.pid === probePid) continue;
+    rows.push(row);
+  }
+  return rows.length ? rows : null;
+}
+
+async function probePosixProcessRows(timeoutMs) {
+  const command = findExecutable('ps') || 'ps';
+  const handle = startProcess({
+    command,
+    args: ['-eo', 'pid=,ppid=,rss=,time=,comm='],
+    stdin: '',
+    timeoutSeconds: Math.max(0.05, timeoutMs / 1000),
+  });
+  const probePid = handle.pid;
+  const res = await handle.promise;
+  if (res.timedOut || res.spawnError || res.exitCode !== 0) return null;
+  const rows = parsePosixProcessRows(res.stdout).filter((r) => r.pid !== probePid);
+  return rows.length ? rows : null;
+}
+
+/**
+ * Cross-platform, zero-dependency process-tree liveness probe.
+ * Never rejects: any probe failure fails open with `available: false` and
+ * `cpuTimeMs`/`memoryBytes` set to `null`.
+ */
+export async function probeProcessTree(pid, options = {}) {
+  const sampledAt = new Date().toISOString();
+  const deadResult = {
+    alive: false,
+    pid,
+    available: true,
+    childCount: 0,
+    childPids: [],
+    activeChildren: [],
+    cpuTimeMs: 0,
+    memoryBytes: 0,
+    sampledAt,
+  };
+  if (!Number.isInteger(pid) || pid <= 0 || !isProcessAlive(pid)) return deadResult;
+
+  const rawTimeout = Number(options?.timeoutMs);
+  const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 1500;
+  const unavailable = {
+    alive: true,
+    pid,
+    available: false,
+    childCount: 0,
+    childPids: [],
+    activeChildren: [],
+    cpuTimeMs: null,
+    memoryBytes: null,
+    sampledAt,
+  };
+
+  let rows = null;
+  try {
+    rows = IS_WINDOWS
+      ? await probeWindowsProcessRows(timeoutMs)
+      : await probePosixProcessRows(timeoutMs);
+  } catch {
+    rows = null;
+  }
+  if (!rows) {
+    return isProcessAlive(pid) ? unavailable : deadResult;
+  }
+  const stats = buildProcessTreeStats(pid, rows);
+  if (!stats.rootFound) {
+    return isProcessAlive(pid) ? unavailable : deadResult;
+  }
+  return {
+    alive: true,
+    pid,
+    available: true,
+    childCount: stats.childCount,
+    childPids: stats.childPids,
+    activeChildren: stats.activeChildren,
+    cpuTimeMs: stats.cpuTimeMs,
+    memoryBytes: stats.memoryBytes,
+    sampledAt,
+  };
+}
+
+/**
+ * Normalize a filesystem path for comparison: resolve it, use forward slashes,
+ * drop redundant/trailing separators (keeping POSIX `/` and Windows drive roots),
+ * and lowercase on Windows.
+ */
+export function normalizePathForCompare(inputPath) {
+  if (typeof inputPath !== 'string') return '';
+  const raw = inputPath.trim();
+  if (!raw) return '';
+  let resolved;
+  try {
+    resolved = path.resolve(raw);
+  } catch {
+    resolved = raw;
+  }
+  let normalized = resolved.replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (normalized.length > 1) {
+    const isDriveRoot = /^[A-Za-z]:\/$/.test(normalized);
+    if (!isDriveRoot) normalized = normalized.replace(/\/+$/, '');
+  }
+  if (IS_WINDOWS) normalized = normalized.toLowerCase();
+  return normalized;
 }
 
 export function formatTimestamp(d = new Date()) {

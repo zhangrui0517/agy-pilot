@@ -28,9 +28,16 @@ export function extractSummary(text) {
 export function startMcpServer({ dataDir, env = {} } = {}) {
   const args = [SERVER_ENTRY];
   if (dataDir) args.push('--data-dir', dataDir);
+  const explicitEnv = env && typeof env === 'object' ? env : {};
+  const childEnv = { ...process.env };
+  if (!Object.prototype.hasOwnProperty.call(explicitEnv, 'AGY_PILOT_WORKER')) {
+    delete childEnv.AGY_PILOT_WORKER;
+  }
+  Object.assign(childEnv, explicitEnv);
+  if (childEnv.AGY_PILOT_WORKER === undefined) delete childEnv.AGY_PILOT_WORKER;
   const child = spawn(process.execPath, args, {
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, ...env },
+    env: childEnv,
     windowsHide: true,
   });
 

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { makeTempDir, startMcpServer, sleep, extractSummary, MOCK_CLI } from './helpers.mjs';
 
@@ -56,7 +57,7 @@ test('MCP stdio: initialize echo, ping, tools/list, protocol errors and stdout p
   assert.equal(init.result.protocolVersion, '2025-06-18');
   assert.deepEqual(init.result.capabilities, { tools: { listChanged: false } });
   assert.equal(init.result.serverInfo.name, 'agy-pilot');
-  assert.equal(init.result.serverInfo.version, '0.4.0');
+  assert.equal(init.result.serverInfo.version, '0.5.0');
   assert.equal(typeof init.result.instructions, 'string');
 
   const ping = await server.request('ping');
@@ -85,11 +86,21 @@ test('MCP stdio: initialize echo, ping, tools/list, protocol errors and stdout p
   for (const tool of list.result.tools) {
     assert.equal(typeof tool.description, 'string');
     assert.ok(tool.description.length > 10);
+    assert.equal(typeof tool.title, 'string');
+    assert.ok(tool.title.length > 0);
+    assert.equal(typeof tool.annotations, 'object');
+    assert.equal(typeof tool.annotations.readOnlyHint, 'boolean');
     assert.equal(tool.inputSchema.type, 'object');
     assert.equal(typeof tool.inputSchema.properties, 'object');
   }
 
   const byName = Object.fromEntries(list.result.tools.map((t) => [t.name, t]));
+  for (const readOnlyName of ['get_config', 'list_tasks', 'list_sessions', 'wait_task']) {
+    assert.equal(byName[readOnlyName].annotations.readOnlyHint, true, `${readOnlyName} should be read-only`);
+  }
+  for (const mutatingName of ['dispatch_task', 'resume_task', 'cancel_task', 'set_config', 'register_custom_agent', 'remove_custom_agent']) {
+    assert.equal(byName[mutatingName].annotations.readOnlyHint, false, `${mutatingName} should not be read-only`);
+  }
   assert.deepEqual(Object.keys(byName.get_config.inputSchema.properties), ['includeModels']);
   assert.deepEqual(
     Object.keys(byName.set_config.inputSchema.properties).sort(),
@@ -98,10 +109,13 @@ test('MCP stdio: initialize echo, ping, tools/list, protocol errors and stdout p
   assert.deepEqual(Object.keys(byName.remove_custom_agent.inputSchema.properties), ['id']);
   assert.deepEqual(Object.keys(byName.list_tasks.inputSchema.properties).sort(), [
     'agent',
+    'includeOutput',
     'limit',
     'status',
     'workDir',
   ]);
+  assert.equal(byName.list_tasks.inputSchema.properties.includeOutput.type, 'boolean');
+  assert.equal(byName.list_tasks.inputSchema.properties.includeOutput.default, false);
   assert.deepEqual(byName.list_tasks.inputSchema.properties.status.enum, [
     'running',
     'completed',
@@ -197,6 +211,7 @@ test('MCP stdio: config tools persist global settings, validate input and report
     assert.equal(typeof agent.capabilities.supportsSessionResume, 'boolean');
     assert.equal(typeof agent.capabilities.supportsWorktree, 'boolean');
     assert.equal(typeof agent.capabilities.supportsReadonly, 'boolean');
+    assert.equal(typeof agent.capabilities.supportsStreaming, 'boolean');
     assert.ok(Array.isArray(agent.models));
   }
   for (const id of ['claude', 'codex', 'opencode', 'gemini', 'qwen', 'aider']) {
@@ -709,6 +724,10 @@ test('MCP stdio: list_tasks and list_sessions query delegation history with filt
   const allPayload = extractSummary(all.text);
   assert.equal(allPayload.count, allPayload.tasks.length);
   assert.ok(allPayload.count >= 4, `expected >= 4 tasks, got ${allPayload.count}`);
+  assert.equal('dashboardUrl' in allPayload, false);
+  assert.equal(all.text.includes('dashboard_url:'), false);
+  assert.equal(allPayload.tasks.every((t) => !('taskUrl' in t)), true);
+  assert.equal(allPayload.tasks.every((t) => !('outputSnippet' in t)), true);
   const t1 = allPayload.tasks.find((t) => t.taskId === s2.taskId);
   assert.ok(t1, 'completed resumed task should be listed');
   assert.equal(t1.status, 'completed');
@@ -737,6 +756,22 @@ test('MCP stdio: list_tasks and list_sessions query delegation history with filt
   assert.equal(t0.turns, 1);
   assert.equal(t0.sessionId, s1.sessionId);
   assert.equal('result' in t0, false);
+
+  // includeOutput adds a bounded outputSnippet without attaching a result field.
+  const withOutput = await server.callTool('list_tasks', { includeOutput: true });
+  assert.equal(withOutput.isError, false, withOutput.text);
+  const withOutputPayload = extractSummary(withOutput.text);
+  assert.equal(withOutputPayload.tasks.every((t) => typeof t.outputSnippet === 'string'), true);
+  assert.equal(withOutputPayload.tasks.every((t) => t.outputSnippet.length <= 2000), true);
+  assert.equal(withOutputPayload.tasks.every((t) => !('result' in t)), true);
+  const t1WithOutput = withOutputPayload.tasks.find((t) => t.taskId === s2.taskId);
+  assert.ok(t1WithOutput);
+  assert.ok(t1WithOutput.outputSnippet.length > 0);
+  assert.equal(t1WithOutput.resultTruncated, false);
+
+  const badIncludeOutput = await server.callTool('list_tasks', { includeOutput: 'yes' });
+  assert.equal(badIncludeOutput.isError, true);
+  assert.match(badIncludeOutput.text, /includeOutput/);
 
   // status filter
   const failedList = await server.callTool('list_tasks', { status: 'failed' });
@@ -805,6 +840,324 @@ test('MCP stdio: list_tasks and list_sessions query delegation history with filt
   assert.match(sessionsBadLimit.text, /limit/);
 
   const closed = await server.close();
+  assert.equal(closed.code, 0);
+  assert.equal(closed.parseErrors.length, 0);
+});
+
+
+test('MCP stdio: zero-port server omits dashboard fields and list_tasks includeOutput exposes live output', async () => {
+  const dataDir = makeTempDir('agy-pilot-mcp-no-dash-');
+  const workDir = makeTempDir('agy-pilot-mcp-no-dash-work-');
+  const server = startMcpServer({ dataDir });
+  let closed;
+  try {
+    await initialize(server);
+    const cfgRes = await server.callTool('get_config', {});
+    assert.equal(cfgRes.isError, false, cfgRes.text);
+    const cfg = JSON.parse(cfgRes.text);
+    assert.equal('dashboardUrl' in cfg, false);
+    assert.equal(fs.existsSync(path.join(dataDir, 'dashboard.json')), false);
+
+    const reg = await server.callTool('register_custom_agent', {
+      id: 'live-mock',
+      name: 'Live Mock',
+      command: process.execPath,
+      argsTemplate: [
+        '-e',
+        "process.stdout.write('LIVE_EARLY_OUTPUT_MARKER'); setTimeout(() => { process.stdout.write('LIVE_FINAL_OUTPUT_MARKER'); }, 1500);",
+      ],
+      inputMode: 'stdin',
+      outputFormat: 'text',
+      setAsDefault: true,
+    });
+    assert.equal(reg.isError, false, reg.text);
+
+    const dispatched = await server.callTool('dispatch_task', {
+      workDir,
+      prompt: '# 执行任务：实时输出查询\n运行中查看输出',
+      waitSeconds: 0.25,
+    });
+    assert.equal(dispatched.isError, false, dispatched.text);
+    const running = extractSummary(dispatched.text);
+    assert.equal(running.status, 'running');
+    assert.equal('dashboardUrl' in running, false);
+    assert.equal('taskUrl' in running, false);
+    assert.equal(dispatched.text.includes('dashboard_url:'), false);
+    assert.equal(dispatched.text.includes('task_url:'), false);
+
+    const listDefault = await server.callTool('list_tasks', { status: 'running' });
+    assert.equal(listDefault.isError, false, listDefault.text);
+    const defaultPayload = extractSummary(listDefault.text);
+    const defaultTask = defaultPayload.tasks.find((t) => t.taskId === running.taskId);
+    assert.ok(defaultTask);
+    assert.equal(defaultTask.status, 'running');
+    assert.equal('result' in defaultTask, false);
+    assert.equal('outputSnippet' in defaultTask, false);
+    assert.equal(typeof defaultTask.lastOutputSnippet, 'string');
+    assert.equal(typeof defaultTask.stdoutBytes, 'number');
+
+    const listLive = await server.callTool('list_tasks', { status: 'running', includeOutput: true });
+    assert.equal(listLive.isError, false, listLive.text);
+    const livePayload = extractSummary(listLive.text);
+    const liveTask = livePayload.tasks.find((t) => t.taskId === running.taskId);
+    assert.ok(liveTask);
+    assert.match(liveTask.outputSnippet, /LIVE_EARLY_OUTPUT_MARKER/);
+    assert.ok(liveTask.outputSnippet.length <= 2000);
+    assert.equal('result' in liveTask, false);
+
+    const done = await server.callTool('wait_task', { taskId: running.taskId, waitSeconds: 10 });
+    assert.equal(done.isError, false, done.text);
+    const doneSummary = extractSummary(done.text);
+    assert.equal(doneSummary.status, 'completed');
+    assert.match(doneSummary.result, /LIVE_FINAL_OUTPUT_MARKER/);
+
+    const listDone = await server.callTool('list_tasks', { includeOutput: true });
+    const doneTask = extractSummary(listDone.text).tasks.find((t) => t.taskId === running.taskId);
+    assert.ok(doneTask);
+    assert.equal(doneTask.status, 'completed');
+    assert.match(doneTask.outputSnippet, /LIVE_FINAL_OUTPUT_MARKER/);
+    assert.ok(doneTask.outputSnippet.length <= 2000);
+    assert.equal('result' in doneTask, false);
+
+    assert.equal(fs.existsSync(path.join(dataDir, 'dashboard.json')), false);
+  } finally {
+    closed = await server.close();
+  }
+  assert.equal(closed.code, 0);
+  assert.equal(closed.parseErrors.length, 0);
+});
+
+test('MCP stdio: dispatch_task and list_tasks expose readable liveLogFile for running and completed tasks', async () => {
+  const dataDir = makeTempDir('agy-pilot-mcp-livelog-');
+  const workDir = makeTempDir('agy-pilot-mcp-livelog-work-');
+  const server = startMcpServer({ dataDir });
+  let closed;
+  try {
+    await initialize(server);
+    const reg = await server.callTool('register_custom_agent', {
+      id: 'live-file-mock',
+      name: 'Live File Mock',
+      command: process.execPath,
+      argsTemplate: [
+        '-e',
+        "process.stdout.write('MCP_LIVE_EARLY');setTimeout(() => { process.stdout.write('MCP_LIVE_DONE'); }, 500);",
+      ],
+      inputMode: 'stdin',
+      outputFormat: 'text',
+      setAsDefault: true,
+    });
+    assert.equal(reg.isError, false, reg.text);
+
+    const dispatched = await server.callTool('dispatch_task', {
+      workDir,
+      prompt: '# 执行任务：直播日志\nMCP_LIVE_PROMPT_BODY',
+      waitSeconds: 0.25,
+    });
+    assert.equal(dispatched.isError, false, dispatched.text);
+    const running = extractSummary(dispatched.text);
+    assert.equal(running.status, 'running');
+    assert.equal(typeof running.liveLogFile, 'string');
+    assert.ok(running.liveLogFile.startsWith(path.join(dataDir, 'live')));
+    assert.ok(running.liveLogFile.endsWith(`${running.taskId}.log`));
+    assert.equal(dispatched.text.includes(`live_log_file: ${running.liveLogFile}`), true);
+    assert.ok(fs.existsSync(running.liveLogFile), 'running live log file must exist');
+
+    const runningList = await server.callTool('list_tasks', { status: 'running' });
+    assert.equal(runningList.isError, false, runningList.text);
+    const listedRunning = extractSummary(runningList.text).tasks.find(
+      (t) => t.taskId === running.taskId
+    );
+    assert.ok(listedRunning);
+    assert.equal(listedRunning.liveLogFile, running.liveLogFile);
+    assert.ok(runningList.text.includes(`liveLogFile=${running.liveLogFile}`));
+
+    const done = await server.callTool('wait_task', { taskId: running.taskId, waitSeconds: 10 });
+    assert.equal(done.isError, false, done.text);
+    const completed = extractSummary(done.text);
+    assert.equal(completed.status, 'completed');
+    assert.equal(completed.liveLogFile, running.liveLogFile);
+    assert.equal(done.text.includes(`live_log_file: ${running.liveLogFile}`), true);
+
+    const liveText = fs.readFileSync(completed.liveLogFile, 'utf8');
+    assert.match(liveText, /Task ID: /);
+    assert.match(liveText, /MCP_LIVE_PROMPT_BODY/);
+    assert.match(liveText, /MCP_LIVE_EARLY/);
+    assert.match(liveText, /\[Summary\]/);
+    assert.match(liveText, /MCP_LIVE_DONE/);
+
+    const doneList = await server.callTool('list_tasks', { status: 'completed' });
+    assert.equal(doneList.isError, false, doneList.text);
+    const listedDone = extractSummary(doneList.text).tasks.find(
+      (t) => t.taskId === running.taskId
+    );
+    assert.ok(listedDone);
+    assert.equal(listedDone.liveLogFile, running.liveLogFile);
+    assert.ok(fs.existsSync(listedDone.liveLogFile));
+  } finally {
+    closed = await server.close();
+  }
+  assert.equal(closed.code, 0);
+  assert.equal(closed.parseErrors.length, 0);
+});
+
+test('MCP stdio: loadPrompt allows workDir/tmpdir promptFiles and rejects outside or traversal paths', async () => {
+  const dataDir = makeTempDir('agy-pilot-mcp-prompt-');
+  const root = makeTempDir('agy-pilot-mcp-prompt-root-');
+  const workDir = path.join(root, 'work');
+  fs.mkdirSync(workDir, { recursive: true });
+  const outsideDir = fs.mkdtempSync(path.join(os.homedir(), '.agy-pilot-outside-prompt-'));
+  const server = startMcpServer({ dataDir });
+  let closed;
+  try {
+    await initialize(server);
+    const reg = await server.callTool('register_custom_agent', {
+      id: 'prompt-mock',
+      name: 'Prompt Mock',
+      command: process.execPath,
+      argsTemplate: [MOCK_CLI, '--format', 'json', '--prefix', 'PROMPT:'],
+      inputMode: 'stdin',
+      outputFormat: 'json',
+      resultField: 'result',
+      sessionIdField: 'meta.sessionId',
+      setAsDefault: true,
+    });
+    assert.equal(reg.isError, false, reg.text);
+
+    const briefInWork = path.join(workDir, 'brief.md');
+    fs.writeFileSync(briefInWork, '# 执行任务：相对简报\nRELATIVE_PROMPT_OK', 'utf8');
+    const relativeRes = await server.callTool('dispatch_task', {
+      workDir,
+      promptFile: 'brief.md',
+    });
+    assert.equal(relativeRes.isError, false, relativeRes.text);
+    const relativeSummary = extractSummary(relativeRes.text);
+    assert.equal(relativeSummary.ok, true);
+    assert.ok(relativeSummary.result.includes('RELATIVE_PROMPT_OK'));
+
+    const absoluteWorkRes = await server.callTool('dispatch_task', {
+      workDir,
+      promptFile: briefInWork,
+    });
+    assert.equal(absoluteWorkRes.isError, false, absoluteWorkRes.text);
+    const absoluteWorkSummary = extractSummary(absoluteWorkRes.text);
+    assert.ok(absoluteWorkSummary.result.includes('RELATIVE_PROMPT_OK'));
+
+    const tmpPromptDir = makeTempDir('agy-pilot-mcp-prompt-tmp-');
+    const tmpPrompt = path.join(tmpPromptDir, 'outside-tmp.md');
+    fs.writeFileSync(tmpPrompt, '# 执行任务：临时简报\nTMPDIR_PROMPT_OK', 'utf8');
+    const tmpRes = await server.callTool('dispatch_task', {
+      workDir,
+      promptFile: tmpPrompt,
+    });
+    assert.equal(tmpRes.isError, false, tmpRes.text);
+    const tmpSummary = extractSummary(tmpRes.text);
+    assert.ok(tmpSummary.result.includes('TMPDIR_PROMPT_OK'));
+
+    // Relative traversal out of workDir is rejected.
+    const escapeFile = path.join(root, 'escape.md');
+    fs.writeFileSync(escapeFile, '# 执行任务：越权\nESCAPE_PROMPT_MARKER', 'utf8');
+    const escapeRes = await server.callTool('dispatch_task', {
+      workDir,
+      promptFile: '../escape.md',
+    });
+    assert.equal(escapeRes.isError, true, escapeRes.text);
+    assert.match(escapeRes.text, /stay inside workDir|traversal/i);
+    assert.equal(escapeRes.text.includes('ESCAPE_PROMPT_MARKER'), false);
+
+    // Absolute path outside every allowed directory is rejected.
+    const outsideFile = path.join(outsideDir, 'secret.md');
+    fs.writeFileSync(outsideFile, '# 执行任务：外部\nOUTSIDE_PROMPT_MARKER', 'utf8');
+    const outsideRes = await server.callTool('dispatch_task', {
+      workDir,
+      promptFile: outsideFile,
+    });
+    assert.equal(outsideRes.isError, true, outsideRes.text);
+    assert.match(outsideRes.text, /outside the allowed directories/i);
+    assert.equal(outsideRes.text.includes('OUTSIDE_PROMPT_MARKER'), false);
+  } finally {
+    closed = await server.close();
+    try {
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup
+    }
+  }
+  assert.equal(closed.code, 0);
+  assert.equal(closed.parseErrors.length, 0);
+});
+
+test('MCP stdio: wait_task and list_tasks expose outputMode and liveness monitoring fields', async () => {
+  const dataDir = makeTempDir('agy-pilot-mcp-monitor-');
+  const workDir = makeTempDir('agy-pilot-mcp-monitor-work-');
+  const server = startMcpServer({ dataDir });
+  let closed;
+  try {
+    await initialize(server);
+    const reg = await server.callTool('register_custom_agent', {
+      id: 'monitor-mock',
+      name: 'Monitor Mock',
+      command: process.execPath,
+      argsTemplate: [MOCK_CLI, '--format', 'json', '--sleep', '1500', '--prefix', 'MON:'],
+      inputMode: 'stdin',
+      outputFormat: 'json',
+      resultField: 'result',
+      sessionIdField: 'meta.sessionId',
+      setAsDefault: true,
+    });
+    assert.equal(reg.isError, false, reg.text);
+
+    const dispatched = await server.callTool('dispatch_task', {
+      workDir,
+      prompt: '# 执行任务：监控字段任务\nmonitor body',
+      waitSeconds: 0.15,
+    });
+    assert.equal(dispatched.isError, false, dispatched.text);
+    const running = extractSummary(dispatched.text);
+    assert.equal(running.status, 'running');
+    assert.equal(running.outputMode, 'buffered');
+    assert.equal(typeof running.currentAction, 'string');
+    assert.ok(Array.isArray(running.recentActions));
+    assert.equal(typeof running.stepCount, 'number');
+    assert.equal(typeof running.lastEventAt, 'string');
+    assert.equal(typeof running.liveness, 'object');
+    assert.ok(running.liveness);
+    assert.equal(running.liveness.alive, true);
+    assert.equal(typeof running.liveness.state, 'string');
+    assert.ok(Array.isArray(running.liveness.activeChildren));
+    assert.equal(running.stalled, false);
+    assert.equal(typeof running.stalledSeconds, 'number');
+    assert.match(dispatched.text, /output_mode: buffered/);
+    assert.match(dispatched.text, /liveness: (active|idle|stalled)/);
+    assert.match(dispatched.text, /stalled: false/);
+
+    const listRes = await server.callTool('list_tasks', { status: 'running' });
+    assert.equal(listRes.isError, false, listRes.text);
+    const listPayload = extractSummary(listRes.text);
+    const listed = listPayload.tasks.find((t) => t.taskId === running.taskId);
+    assert.ok(listed, `running task missing from list: ${listRes.text}`);
+    assert.equal(listed.outputMode, 'buffered');
+    assert.equal(typeof listed.currentAction, 'string');
+    assert.ok(Array.isArray(listed.recentActions));
+    assert.equal(typeof listed.stepCount, 'number');
+    assert.equal(typeof listed.liveness, 'object');
+    assert.ok(listed.liveness);
+    assert.equal(listed.stalled, false);
+    assert.equal(typeof listed.stalledSeconds, 'number');
+    assert.match(listRes.text, /outputMode=buffered/);
+    assert.match(listRes.text, /currentAction=/);
+    assert.match(listRes.text, /recentActions=/);
+    assert.match(listRes.text, /stepCount=0/);
+    assert.match(listRes.text, /liveness=(active|idle|stalled)/);
+    assert.match(listRes.text, /stalled=false/);
+
+    const done = await server.callTool('wait_task', { taskId: running.taskId, waitSeconds: 10 });
+    assert.equal(done.isError, false, done.text);
+    const summary = extractSummary(done.text);
+    assert.equal(summary.ok, true);
+    assert.equal(summary.status, 'completed');
+  } finally {
+    closed = await server.close();
+  }
   assert.equal(closed.code, 0);
   assert.equal(closed.parseErrors.length, 0);
 });

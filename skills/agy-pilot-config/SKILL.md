@@ -16,11 +16,14 @@ description: >-
 
 仅保留单一全局配置 `${PLUGIN_DATA}/config.json`（默认 `~/.gemini/config/agy-pilot-data/config.json`），**没有项目级作用域**；所有配置工具都不接受 `scope` 或 `workDir`。
 
-`get_config` 返回 `{ configPath, config, effective, agents }`：
+`get_config` 返回 `{ configPath, config, effective, agents, system }`：
 
 - `config`：落盘配置（`defaultAgent`、`timeoutSeconds`、`agents.<id>` 的 `defaultModel` / `defaultMode` / `effort` / `extraArgs`、`customAgents.<id>`）；
 - `effective`：生效值（`defaultAgent`、`timeoutSeconds`、`agentSettings`、`customAgents`、`configuredDefaultUnavailable`、`installedAgents`）；
-- `agents`：各引擎安装状态、路径、版本、能力，以及传 `includeModels: true` 时的可选模型。
+- `agents`：各引擎安装状态、路径、版本、能力，以及传 `includeModels: true` 时的可选模型；
+- `system`：本机资源快照，含 `totalMemoryMB`（总内存 MB）、`freeMemoryMB`（空闲内存 MB）、`freeMemoryRatio`（空闲内存占比）、`cpuCount`（CPU 核数）、`activeTasks`（当前活跃委派任务数）、`recommendedMaxParallel`（建议最大并行数，1..4）与 `availableParallelSlots`（当前可用并行槽位），用于判断并行派发容量，无需额外执行 shell 命令。
+
+> 查看当前委派智能体的实时状态（当前动作、子进程活性、疑似卡死预警、`outputMode` / `recentActions`、最新输出摘要与 `liveLogFile`）与 `agy` CLI 底部固定状态栏（`statusLine`）配置，请使用 `agy-pilot-status` Skill（`/agy-pilot-status`）。
 
 ## 路径 A：自然语言直达（0 轮追问）
 

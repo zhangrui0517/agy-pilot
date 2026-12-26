@@ -7,6 +7,17 @@ function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
+function toMcpToolDefinition(def) {
+  const tool = {
+    name: def.name,
+    description: def.description,
+    inputSchema: def.inputSchema,
+  };
+  if (typeof def.title === 'string' && def.title.trim()) tool.title = def.title;
+  if (isPlainObject(def.annotations)) tool.annotations = def.annotations;
+  return tool;
+}
+
 /**
  * Create a newline-delimited JSON-RPC 2.0 MCP server over stdio.
  * Only JSON-RPC frames are ever written to `output`; diagnostics go to `logger` (stderr).
@@ -106,7 +117,11 @@ export function createMcpServer({
           if (hasId) sendResult(id, {});
           return;
         case 'tools/list':
-          if (hasId) sendResult(id, { tools: definitions });
+          if (hasId) {
+            sendResult(id, {
+              tools: definitions.map((def) => toMcpToolDefinition(def)),
+            });
+          }
           return;
         case 'tools/call': {
           if (!hasId) return;

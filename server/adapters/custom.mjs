@@ -220,6 +220,8 @@ export function createCustomAdapter(rawDef) {
     supportsSessionResume,
     supportsWorktree: false,
     supportsReadonly: true,
+    supportsStreaming: false,
+    capabilities: { supportsStreaming: false },
 
     buildCommand(ctx) {
       const isResume = Boolean(ctx.isResume);

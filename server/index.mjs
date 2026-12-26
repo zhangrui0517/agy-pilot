@@ -58,22 +58,35 @@ const dataDir = resolveDataDir(cli.dataDir);
 const version = readPluginVersion();
 const executor = createToolExecutor({ dataDir, version });
 
+let shutdownPromise = null;
+function shutdownAll() {
+  if (shutdownPromise) return shutdownPromise;
+  shutdownPromise = (async () => {
+    try {
+      executor.shutdown();
+    } catch {
+      // ignore
+    }
+  })();
+  return shutdownPromise;
+}
+
 const server = createMcpServer({
   name: 'agy-pilot',
   version,
   definitions: executor.definitions,
   callTool: executor.callTool,
-  onClose: () => executor.shutdown(),
+  onClose: () => {
+    shutdownAll();
+  },
   logger: (message) => process.stderr.write(`${message}\n`),
 });
 
 process.on('SIGINT', () => {
-  executor.shutdown();
-  process.exit(0);
+  shutdownAll().then(() => process.exit(0));
 });
 process.on('SIGTERM', () => {
-  executor.shutdown();
-  process.exit(0);
+  shutdownAll().then(() => process.exit(0));
 });
 
 process.on('uncaughtException', (err) => {
@@ -88,8 +101,12 @@ process.stdout.on('error', (err) => {
 
 server
   .start()
-  .then(() => process.exit(0))
-  .catch((err) => {
+  .then(async () => {
+    await shutdownAll();
+    process.exit(0);
+  })
+  .catch(async (err) => {
     process.stderr.write(`[agy-pilot] fatal: ${err?.stack || err}\n`);
+    await shutdownAll();
     process.exit(1);
   });

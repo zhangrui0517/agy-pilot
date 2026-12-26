@@ -15,6 +15,8 @@ export const geminiAdapter = {
   supportsSessionResume: true,
   supportsWorktree: true,
   supportsReadonly: true,
+  supportsStreaming: false,
+  capabilities: { supportsStreaming: false },
 
   buildCommand(ctx) {
     const args = [

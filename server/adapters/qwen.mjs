@@ -14,6 +14,8 @@ export const qwenAdapter = {
   supportsSessionResume: true,
   supportsWorktree: false,
   supportsReadonly: true,
+  supportsStreaming: false,
+  capabilities: { supportsStreaming: false },
 
   buildCommand(ctx) {
     const args = ['-p', '--output-format', 'json'];

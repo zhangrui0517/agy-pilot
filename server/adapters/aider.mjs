@@ -11,6 +11,8 @@ export const aiderAdapter = {
   supportsSessionResume: false,
   supportsWorktree: false,
   supportsReadonly: true,
+  supportsStreaming: false,
+  capabilities: { supportsStreaming: false },
 
   buildCommand(ctx) {
     const tmpDir = createTempDir('agy-pilot-aider-');

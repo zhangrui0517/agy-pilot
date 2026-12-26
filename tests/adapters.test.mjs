@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { spawn } from 'node:child_process';
 import { claudeAdapter } from '../server/adapters/claude.mjs';
 import { opencodeAdapter } from '../server/adapters/opencode.mjs';
 import { codexAdapter } from '../server/adapters/codex.mjs';
@@ -15,6 +16,8 @@ import {
   parseJsonLines,
   getByPath,
   deepFindValue,
+  createLineBuffer,
+  formatActionLabel,
 } from '../server/adapters/base.mjs';
 import {
   tokenizeArgs,
@@ -23,7 +26,12 @@ import {
   normalizeCustomDefinition,
 } from '../server/adapters/custom.mjs';
 import { createAdapterRegistry, resolveActiveAgent, probeAdapter, DETECTION_PRIORITY } from '../server/adapters/registry.mjs';
-import { findExecutable } from '../server/exec-utils.mjs';
+import {
+  findExecutable,
+  parseCpuTimeToMs,
+  buildProcessTreeStats,
+  probeProcessTree,
+} from '../server/exec-utils.mjs';
 
 const ctx = (over = {}) => ({
   prompt: '请检查 repo',
@@ -64,7 +72,15 @@ test('claude adapter: command assembly (no --bare) and JSON parsing', () => {
   );
   assert.equal(cmd.command, 'claude');
   assert.equal(cmd.stdin, '请检查 repo');
-  assert.deepEqual(cmd.args.slice(0, 5), ['-p', '--output-format', 'json', '--permission-mode', 'auto']);
+  assert.deepEqual(cmd.args.slice(0, 6), [
+    '-p',
+    '--output-format',
+    'stream-json',
+    '--verbose',
+    '--permission-mode',
+    'auto',
+  ]);
+  assert.ok(!cmd.args.includes('--dangerously-skip-permissions'));
   assert.ok(!cmd.args.includes('--bare'));
   assert.ok(cmd.args.includes('--model'));
   assert.equal(cmd.args[cmd.args.indexOf('--model') + 1], 'sonnet');
@@ -78,6 +94,7 @@ test('claude adapter: command assembly (no --bare) and JSON parsing', () => {
   assert.equal(readonly.args[readonly.args.indexOf('--permission-mode') + 1], 'plan');
   const full = claudeAdapter.buildCommand(ctx({ mode: 'full', worktree: true }));
   assert.equal(full.args[full.args.indexOf('--permission-mode') + 1], 'bypassPermissions');
+  assert.ok(full.args.includes('--dangerously-skip-permissions'));
   assert.ok(full.args.includes('--worktree'));
 
   const resume = claudeAdapter.buildCommand(
@@ -86,7 +103,33 @@ test('claude adapter: command assembly (no --bare) and JSON parsing', () => {
   assert.equal(resume.args[resume.args.indexOf('--resume') + 1], 'sid-1');
   assert.equal(resume.args[resume.args.indexOf('--append-system-prompt') + 1], 'custom suffix');
   const resumeNoSys = claudeAdapter.buildCommand(ctx({ isResume: true, sessionId: 'sid-1' }));
-  assert.ok(!resumeNoSys.args.includes('--append-system-prompt'));
+  assert.equal(
+    resumeNoSys.args[resumeNoSys.args.indexOf('--append-system-prompt') + 1],
+    DEFAULT_WORKER_SYSTEM_PROMPT
+  );
+  const resumeEmptySys = claudeAdapter.buildCommand(
+    ctx({ isResume: true, sessionId: 'sid-1', appendSystemPrompt: '' })
+  );
+  assert.equal(
+    resumeEmptySys.args[resumeEmptySys.args.indexOf('--append-system-prompt') + 1],
+    DEFAULT_WORKER_SYSTEM_PROMPT
+  );
+  const resumeUndefinedSys = claudeAdapter.buildCommand({
+    isResume: true,
+    sessionId: 'sid-1',
+    prompt: '继续',
+    workDir: process.cwd(),
+    mode: 'edit',
+  });
+  assert.equal(
+    resumeUndefinedSys.args[resumeUndefinedSys.args.indexOf('--append-system-prompt') + 1],
+    DEFAULT_WORKER_SYSTEM_PROMPT
+  );
+  const firstEmptySys = claudeAdapter.buildCommand(ctx({ appendSystemPrompt: '' }));
+  assert.equal(
+    firstEmptySys.args[firstEmptySys.args.indexOf('--append-system-prompt') + 1],
+    DEFAULT_WORKER_SYSTEM_PROMPT
+  );
 
   const parsed = claudeAdapter.parseOutput({
     stdout: JSON.stringify({
@@ -229,7 +272,8 @@ test('codex adapter: new/resume commands, temp out file parsing and cleanup', ()
   assert.equal(args[3], cmd.meta.outFile);
   assert.equal(args[args.indexOf('-C') + 1], workDir);
   assert.equal(args[args.indexOf('-s') + 1], 'workspace-write');
-  assert.ok(args.includes('--approve-for-me'));
+  assert.ok(args.includes('--full-auto'));
+  assert.ok(!args.includes('--approve-for-me'));
   assert.ok(!args.includes('--dangerously-bypass-approvals-and-sandbox'));
   assert.equal(args[args.indexOf('-m') + 1], 'gpt-5-codex');
   assert.ok(args.includes('--worktree'));
@@ -263,11 +307,13 @@ test('codex adapter: new/resume commands, temp out file parsing and cleanup', ()
   const roCmd = codexAdapter.buildCommand(ctx({ mode: 'readonly' }));
   assert.equal(roCmd.args[roCmd.args.indexOf('-s') + 1], 'read-only');
   assert.ok(!roCmd.args.includes('--approve-for-me'));
+  assert.ok(!roCmd.args.includes('--full-auto'));
   roCmd.cleanup();
 
   const fullCmd = codexAdapter.buildCommand(ctx({ mode: 'full' }));
   assert.equal(fullCmd.args[fullCmd.args.indexOf('-s') + 1], 'danger-full-access');
   assert.ok(fullCmd.args.includes('--dangerously-bypass-approvals-and-sandbox'));
+  assert.ok(!fullCmd.args.includes('--full-auto'));
   fullCmd.cleanup();
 
   const resume = codexAdapter.buildCommand(
@@ -279,10 +325,12 @@ test('codex adapter: new/resume commands, temp out file parsing and cleanup', ()
     '--json',
     '-o',
     resume.meta.outFile,
-    '-m',
+    '-C',
   ]);
+  assert.equal(resume.args[resume.args.indexOf('-C') + 1], workDir);
+  assert.equal(resume.args[resume.args.indexOf('-s') + 1], 'workspace-write');
   assert.equal(resume.args[resume.args.indexOf('-m') + 1], 'o3');
-  assert.ok(!resume.args.includes('-s'));
+  assert.ok(!resume.args.includes('--approve-for-me'));
   assert.deepEqual(resume.args.slice(-3), [
     '--skip-git-repo-check',
     '11111111-2222-3333-4444-555555555555',
@@ -293,8 +341,17 @@ test('codex adapter: new/resume commands, temp out file parsing and cleanup', ()
   const resumeFull = codexAdapter.buildCommand(
     ctx({ mode: 'full', isResume: true, sessionId: 'sid-full' })
   );
+  assert.equal(resumeFull.args[resumeFull.args.indexOf('-s') + 1], 'danger-full-access');
   assert.ok(resumeFull.args.includes('--dangerously-bypass-approvals-and-sandbox'));
+  assert.equal(resumeFull.args[resumeFull.args.indexOf('-C') + 1], workDir);
   resumeFull.cleanup();
+
+  const resumeRo = codexAdapter.buildCommand(
+    ctx({ mode: 'readonly', isResume: true, sessionId: 'sid-ro' })
+  );
+  assert.equal(resumeRo.args[resumeRo.args.indexOf('-s') + 1], 'read-only');
+  assert.equal(resumeRo.args[resumeRo.args.indexOf('-C') + 1], workDir);
+  resumeRo.cleanup();
 
   assert.throws(() => codexAdapter.buildCommand(ctx({ isResume: true, sessionId: '' })), /sessionId/);
 
@@ -786,4 +843,442 @@ test('resolveActiveAgent zero-config auto-detects the first installed agent', ()
   assert.equal(realResult.agentId, expected);
   assert.equal(realResult.configuredDefaultUnavailable, '');
   if (expected) assert.equal(realResult.source, 'auto-detected');
+});
+
+test('base streaming helpers: line buffer splits chunks and strips CRLF', () => {
+  const lines = [];
+  const buffer = createLineBuffer((line) => lines.push(line));
+  buffer.push('{"a":1}\n{"b":');
+  assert.deepEqual(lines, ['{"a":1}']);
+  buffer.push('2}\r\n{"c":3}');
+  assert.deepEqual(lines, ['{"a":1}', '{"b":2}']);
+  assert.equal(buffer.pending(), '{"c":3}');
+  buffer.flush();
+  assert.deepEqual(lines, ['{"a":1}', '{"b":2}', '{"c":3}']);
+  buffer.flush();
+  assert.equal(lines.length, 3);
+  buffer.push(Buffer.from('buffered line\n'));
+  assert.equal(lines[lines.length - 1], 'buffered line');
+  assert.equal(buffer.pending(), '');
+  buffer.push(null);
+  buffer.push('');
+  assert.equal(lines.length, 4);
+});
+
+test('base streaming helpers: formatActionLabel builds compact readable labels', () => {
+  assert.equal(
+    formatActionLabel('Read', { file_path: 'C:\\code\\agy-pilot\\server\\tools.mjs' }),
+    'Read server/tools.mjs'
+  );
+  assert.equal(formatActionLabel('view', { path: 'README.md' }), 'Read README.md');
+  assert.equal(formatActionLabel('Edit', { file_path: '/repo/src/app.js' }), 'Edit src/app.js');
+  assert.equal(formatActionLabel('write_file', { path: 'new.txt' }), 'Edit new.txt');
+  assert.equal(
+    formatActionLabel('Bash', { command: 'node --test\n  tests/adapters.test.mjs' }),
+    'Bash node --test tests/adapters.test.mjs'
+  );
+  assert.equal(
+    formatActionLabel('run_command', { command: 'x'.repeat(80) }),
+    `Bash ${'x'.repeat(44)}…`
+  );
+  assert.equal(formatActionLabel('Grep', { pattern: 'probeProcessTree' }), 'Search probeProcessTree');
+  assert.equal(
+    formatActionLabel('Search', { query: 'q'.repeat(60) }),
+    `Search ${'q'.repeat(39)}…`
+  );
+  assert.equal(formatActionLabel('mcp__foo__bar', { description: 'do thing' }), 'mcp__foo__bar do thing');
+  assert.equal(formatActionLabel('mcp__foo__bar', undefined), 'mcp__foo__bar');
+  assert.equal(formatActionLabel('', {}), 'action');
+  const long = formatActionLabel('mcp__something__tool', { description: 'y'.repeat(200) });
+  assert.ok(long.length <= 72);
+  assert.ok(long.endsWith('…'));
+});
+
+test('adapters declare supportsStreaming capability', () => {
+  assert.equal(claudeAdapter.supportsStreaming, true);
+  assert.equal(claudeAdapter.capabilities.supportsStreaming, true);
+  assert.equal(codexAdapter.supportsStreaming, true);
+  assert.equal(codexAdapter.capabilities.supportsStreaming, true);
+  for (const adapter of [opencodeAdapter, geminiAdapter, qwenAdapter, aiderAdapter]) {
+    assert.equal(adapter.supportsStreaming, false);
+    assert.equal(adapter.capabilities.supportsStreaming, false);
+  }
+  const custom = createCustomAdapter({
+    id: 'c-stream',
+    name: 'C Stream',
+    command: 'node',
+    argsTemplate: ['a.js'],
+  });
+  assert.equal(custom.supportsStreaming, false);
+  assert.equal(custom.capabilities.supportsStreaming, false);
+  assert.equal(typeof claudeAdapter.createStreamParser, 'function');
+  assert.equal(typeof codexAdapter.createStreamParser, 'function');
+});
+
+test('claude stream parser: chunked stream-json events, live logs and finalize', () => {
+  const parser = claudeAdapter.createStreamParser();
+  const events = [
+    { type: 'system', subtype: 'init', session_id: 'sid-stream', model: 'claude-sonnet-4-5' },
+    {
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'tool_use', id: 't1', name: 'Read', input: { file_path: 'C:/repo/server/tools.mjs' } },
+        ],
+      },
+    },
+    {
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 't1',
+            is_error: true,
+            content: [{ type: 'text', text: 'ENOENT: no such file\nstack...' }],
+          },
+        ],
+      },
+    },
+    {
+      type: 'assistant',
+      message: { content: [{ type: 'text', text: '第一行摘要\n第二行细节' }] },
+    },
+    {
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      result: '最终答复',
+      session_id: 'sid-stream',
+      num_turns: 2,
+      duration_ms: 500,
+      total_cost_usd: 0.03,
+      usage: { input_tokens: 7 },
+    },
+  ];
+  const payload = `${events.map((e) => JSON.stringify(e)).join('\n')}\n`;
+  const noisy = `not a json line\n${payload}`;
+  const midpoint = Math.floor(noisy.length / 2);
+  const first = parser.push(noisy.slice(0, midpoint), 'stdout');
+  const second = parser.push(noisy.slice(midpoint), 'stdout');
+  const stderrPush = parser.push('stderr noise\n', 'stderr');
+  const logs = [...first.logLines, ...second.logLines];
+  assert.equal(first.events + second.events, events.length);
+  assert.equal(stderrPush.events, 0);
+  assert.deepEqual(stderrPush.logLines, []);
+  assert.deepEqual(logs, ['[step #1] Read server/tools.mjs', '[tool_error] ENOENT: no such file']);
+  const state = parser.getState();
+  assert.equal(state.sessionId, 'sid-stream');
+  assert.equal(state.model, 'claude-sonnet-4-5');
+  assert.equal(state.stepCount, 1);
+  assert.deepEqual(state.recentActions.map((a) => a.action), ['Read server/tools.mjs']);
+  assert.equal(state.currentAction, '已完成');
+  assert.equal(state.lastError, 'ENOENT: no such file');
+  assert.equal(state.textPreview, '第一行摘要');
+  assert.equal(state.lastText, '最终答复');
+  assert.equal(state.isError, false);
+  assert.equal(state.numTurns, 2);
+  assert.equal(state.durationMs, 500);
+  assert.equal(state.totalCostUsd, 0.03);
+  assert.deepEqual(state.usage, { input_tokens: 7 });
+  assert.equal(state.result.result, '最终答复');
+  assert.ok(Number.isFinite(state.lastEventAt));
+
+  // partial trailing line is only processed on finalize()
+  const partialParser = claudeAdapter.createStreamParser();
+  const partial = partialParser.push(JSON.stringify(events[0]));
+  assert.equal(partial.events, 0);
+  assert.equal(partialParser.getState().sessionId, '');
+  const finalized = partialParser.finalize();
+  assert.equal(finalized.sessionId, 'sid-stream');
+  assert.equal(finalized.model, 'claude-sonnet-4-5');
+
+  // recentActions ring is capped at 8
+  const ringParser = claudeAdapter.createStreamParser();
+  for (let i = 0; i < 10; i++) {
+    ringParser.push(
+      `${JSON.stringify({
+        type: 'assistant',
+        message: {
+          content: [{ type: 'tool_use', name: 'Bash', input: { command: `cmd-${i}` } }],
+        },
+      })}\n`
+    );
+  }
+  const ringState = ringParser.getState();
+  assert.equal(ringState.stepCount, 10);
+  assert.equal(ringState.recentActions.length, 8);
+  assert.equal(ringState.recentActions[0].action, 'Bash cmd-2');
+  assert.equal(ringState.recentActions[7].action, 'Bash cmd-9');
+  assert.equal(ringState.currentAction, 'Bash cmd-9');
+});
+
+test('claude parseOutput supports stream-json NDJSON alongside legacy JSON', () => {
+  const ndjson = [
+    JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sid-nd', model: 'm-1' }),
+    JSON.stringify({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'ls' } }] },
+    }),
+    JSON.stringify({
+      type: 'assistant',
+      message: { content: [{ type: 'text', text: '中间文本' }] },
+    }),
+    JSON.stringify({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      result: '流式完成',
+      session_id: 'sid-nd',
+      num_turns: 4,
+      duration_ms: 987,
+      total_cost_usd: 0.05,
+      usage: { output_tokens: 20 },
+    }),
+    'non-json trailer line',
+  ].join('\n');
+  const parsed = claudeAdapter.parseOutput({ stdout: ndjson, stderr: '', exitCode: 0, ctx: ctx() });
+  assert.equal(parsed.text, '流式完成');
+  assert.equal(parsed.sessionId, 'sid-nd');
+  assert.equal(parsed.isError, false);
+  assert.equal(parsed.error, '');
+  assert.equal(parsed.turns, 4);
+  assert.equal(parsed.durationMs, 987);
+  assert.equal(parsed.costUsd, 0.05);
+  assert.deepEqual(parsed.usage, { output_tokens: 20 });
+  assert.equal(parsed.subtype, 'success');
+  assert.equal(parsed.model, 'm-1');
+
+  // assistant text backfills when the result event has no textual result
+  const noResultText = [
+    JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sid-nd2' }),
+    JSON.stringify({
+      type: 'assistant',
+      message: { content: [{ type: 'text', text: '来自 assistant' }] },
+    }),
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: '', session_id: 'sid-nd2' }),
+  ].join('\n');
+  const parsed2 = claudeAdapter.parseOutput({ stdout: noResultText, stderr: '', exitCode: 0, ctx: ctx() });
+  assert.equal(parsed2.text, '来自 assistant');
+  assert.equal(parsed2.sessionId, 'sid-nd2');
+  assert.equal(parsed2.isError, false);
+
+  // error result event in stream mode
+  const errStream = [
+    JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sid-err' }),
+    JSON.stringify({
+      type: 'result',
+      subtype: 'error_during_execution',
+      is_error: true,
+      result: 'API Error: overloaded',
+      session_id: 'sid-err',
+    }),
+  ].join('\n');
+  const parsedErr = claudeAdapter.parseOutput({ stdout: errStream, stderr: '', exitCode: 0, ctx: ctx() });
+  assert.equal(parsedErr.isError, true);
+  assert.equal(parsedErr.error, 'API Error: overloaded');
+  assert.equal(parsedErr.text, 'API Error: overloaded');
+
+  // truncated stream with no terminal result event
+  const truncated = [
+    JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sid-cut' }),
+    JSON.stringify({
+      type: 'assistant',
+      message: { content: [{ type: 'text', text: '半截输出' }] },
+    }),
+  ].join('\n');
+  const parsedCut = claudeAdapter.parseOutput({
+    stdout: truncated,
+    stderr: 'killed',
+    exitCode: 137,
+    ctx: ctx(),
+  });
+  assert.equal(parsedCut.isError, true);
+  assert.equal(parsedCut.error, 'killed');
+  assert.equal(parsedCut.text, '半截输出');
+  assert.equal(parsedCut.sessionId, 'sid-cut');
+});
+
+test('codex stream parser: thread/turn/item events and live logs', () => {
+  const parser = codexAdapter.createStreamParser();
+  const lines = [
+    JSON.stringify({ type: 'thread.started', thread_id: 'thread-live' }),
+    JSON.stringify({ type: 'turn.started' }),
+    JSON.stringify({
+      type: 'item.started',
+      item: {
+        id: 'i1',
+        type: 'command_execution',
+        command: 'node --test tests/adapters.test.mjs',
+        status: 'in_progress',
+      },
+    }),
+    JSON.stringify({
+      type: 'item.completed',
+      item: {
+        id: 'i1',
+        type: 'command_execution',
+        command: 'node --test tests/adapters.test.mjs',
+        exit_code: 0,
+        status: 'completed',
+      },
+    }),
+    JSON.stringify({
+      type: 'item.started',
+      item: {
+        id: 'i2',
+        type: 'file_change',
+        changes: [{ path: 'C:\\repo\\server\\exec-utils.mjs', kind: 'update' }],
+      },
+    }),
+    JSON.stringify({
+      type: 'item.completed',
+      item: {
+        id: 'i2',
+        type: 'file_change',
+        status: 'completed',
+        changes: [{ path: 'C:\\repo\\server\\exec-utils.mjs', kind: 'update' }],
+      },
+    }),
+    JSON.stringify({
+      type: 'item.completed',
+      item: { id: 'i3', type: 'agent_message', text: '完成报告\n细节' },
+    }),
+    JSON.stringify({
+      type: 'item.completed',
+      item: { id: 'i4', type: 'error', message: 'sandbox denied' },
+    }),
+    JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 11 } }),
+  ];
+  const payload = `${lines.join('\n')}\n`;
+  const mid = Math.floor(payload.length / 2);
+  const first = parser.push(payload.slice(0, mid));
+  const second = parser.push(payload.slice(mid));
+  const logs = [...first.logLines, ...second.logLines];
+  assert.equal(first.events + second.events, lines.length);
+  const state = parser.getState();
+  assert.equal(state.sessionId, 'thread-live');
+  assert.equal(state.stepCount, 2);
+  assert.deepEqual(logs, [
+    '[step #1] Bash node --test tests/adapters.test.mjs',
+    '[step #2] Edit server/exec-utils.mjs',
+    '[tool_error] sandbox denied',
+  ]);
+  assert.equal(state.currentAction, '已完成');
+  assert.equal(state.turns, 1);
+  assert.deepEqual(state.usage, { input_tokens: 11 });
+  assert.equal(state.lastText, '完成报告\n细节');
+  assert.equal(state.textPreview, '完成报告');
+  assert.equal(state.lastError, 'sandbox denied');
+  assert.deepEqual(state.recentActions.map((a) => a.action), [
+    'Bash node --test tests/adapters.test.mjs',
+    'Edit server/exec-utils.mjs',
+  ]);
+
+  // non-zero exit code and turn.failed produce tool errors
+  const failParser = codexAdapter.createStreamParser();
+  failParser.push(
+    `${JSON.stringify({
+      type: 'item.completed',
+      item: { id: 'e1', type: 'command_execution', command: 'bad-cmd', exit_code: 2 },
+    })}\n${JSON.stringify({ type: 'turn.failed', message: 'rate limited' })}\n`
+  );
+  const failState = failParser.finalize();
+  assert.equal(failState.stepCount, 1);
+  assert.equal(failState.lastError, 'rate limited');
+  assert.equal(failState.currentAction, '出错');
+  assert.equal(failState.recentActions[0].action, 'Bash bad-cmd');
+});
+
+test('process tree probe helpers: cpu parsing and tree aggregation', () => {
+  assert.equal(parseCpuTimeToMs('00:00:01.50'), 1500);
+  assert.equal(parseCpuTimeToMs('1:02'), 62000);
+  assert.equal(parseCpuTimeToMs('01:02:03'), 3723000);
+  assert.equal(parseCpuTimeToMs('2-01:00:00'), (2 * 86400 + 3600) * 1000);
+  assert.equal(parseCpuTimeToMs(''), 0);
+  assert.equal(parseCpuTimeToMs('bogus'), 0);
+
+  const rows = [
+    { pid: 100, ppid: 1, name: 'node.exe', cpuTimeMs: 1000, memoryBytes: 50_000_000 },
+    { pid: 200, ppid: 100, name: 'node.exe', cpuTimeMs: 250, memoryBytes: 10_000_000 },
+    { pid: 300, ppid: 200, name: 'python.exe', cpuTimeMs: 500, memoryBytes: 20_000_000 },
+    { pid: 400, ppid: 100, name: 'PYTHON.EXE', cpuTimeMs: 125, memoryBytes: 5_000_000 },
+    { pid: 500, ppid: 400, name: 'rg.exe', cpuTimeMs: 25, memoryBytes: 1_000_000 },
+    { pid: 600, ppid: 999, name: 'unrelated.exe', cpuTimeMs: 9999, memoryBytes: 99_000_000 },
+  ];
+  const stats = buildProcessTreeStats(100, rows);
+  assert.equal(stats.rootFound, true);
+  assert.deepEqual(stats.childPids, [200, 400, 300, 500]);
+  assert.equal(stats.childCount, 4);
+  assert.deepEqual(stats.activeChildren, ['node.exe', 'PYTHON.EXE', 'rg.exe']);
+  assert.equal(stats.cpuTimeMs, 1900);
+  assert.equal(stats.memoryBytes, 86_000_000);
+
+  // Cycles and malformed rows must terminate and never include the root as a child
+  const cyclic = [
+    { pid: 10, ppid: 20, name: 'a', cpuTimeMs: 5, memoryBytes: 10 },
+    { pid: 20, ppid: 10, name: 'b', cpuTimeMs: 5, memoryBytes: 10 },
+    { pid: 30, ppid: 20, name: 'a', cpuTimeMs: 5, memoryBytes: 10 },
+    { pid: 'bad', ppid: 10 },
+    null,
+  ];
+  const cycleStats = buildProcessTreeStats(10, cyclic);
+  assert.equal(cycleStats.rootFound, true);
+  assert.deepEqual(cycleStats.childPids, [20, 30]);
+  assert.equal(cycleStats.childCount, 2);
+  assert.deepEqual(cycleStats.activeChildren, ['b', 'a']);
+  assert.equal(cycleStats.cpuTimeMs, 15);
+  assert.equal(cycleStats.memoryBytes, 30);
+  assert.ok(!cycleStats.childPids.includes(10));
+
+  const missing = buildProcessTreeStats(123456, rows);
+  assert.equal(missing.rootFound, false);
+});
+
+test('probeProcessTree reports local liveness and fails open for dead pids', async () => {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], {
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  try {
+    const alive = await probeProcessTree(process.pid);
+    assert.equal(alive.alive, true);
+    assert.equal(alive.pid, process.pid);
+    assert.equal(typeof alive.sampledAt, 'string');
+    assert.ok(alive.sampledAt.length > 0);
+    assert.ok(Array.isArray(alive.childPids));
+    assert.ok(Array.isArray(alive.activeChildren));
+    if (alive.available) {
+      assert.ok(Number.isFinite(alive.cpuTimeMs));
+      assert.ok(Number.isFinite(alive.memoryBytes));
+      assert.equal(alive.childCount, alive.childPids.length);
+      assert.ok(alive.childPids.includes(child.pid));
+      assert.ok(alive.childCount >= 1);
+      assert.ok(alive.activeChildren.length >= 1);
+    } else {
+      assert.equal(alive.childCount, 0);
+      assert.deepEqual(alive.childPids, []);
+      assert.equal(alive.cpuTimeMs, null);
+      assert.equal(alive.memoryBytes, null);
+    }
+  } finally {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // already exited
+    }
+  }
+
+  const dead = await probeProcessTree(2147483647);
+  assert.equal(dead.alive, false);
+  assert.equal(dead.available, true);
+  assert.equal(dead.childCount, 0);
+  assert.deepEqual(dead.childPids, []);
+  assert.deepEqual(dead.activeChildren, []);
+  assert.equal(dead.cpuTimeMs, 0);
+  assert.equal(dead.memoryBytes, 0);
+
+  const invalid = await probeProcessTree(-1);
+  assert.equal(invalid.alive, false);
+  assert.equal(invalid.available, true);
 });

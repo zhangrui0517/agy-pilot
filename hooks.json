@@ -21,5 +21,19 @@
         "timeout": 10
       }
     ]
+  },
+  "agy-pilot-delegation-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|invoke_subagent|run_workflow",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"hooks/delegation-guard.mjs\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
   }
 }

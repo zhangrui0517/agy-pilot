@@ -64,9 +64,25 @@ const templateProp = (description) => ({
   description,
 });
 
+const OUTPUT_SNIPPET_MAX_CHARS = 2000;
+
+const MODE_RANKS = { readonly: 0, edit: 1, full: 2 };
+const GUARDED_TOOL_NAMES = new Set(['dispatch_task', 'resume_task', 'wait_task', 'cancel_task']);
+const MAX_REWORK_ROUNDS = 2;
+const MAX_SESSION_TURNS = 1 + MAX_REWORK_ROUNDS;
+
+function structuredToolError(fields) {
+  return {
+    text: jsonText({ isError: true, ...fields }),
+    isError: true,
+  };
+}
+
 export const TOOL_DEFINITIONS = [
   {
     name: 'get_config',
+    title: '获取 AGY Pilot 配置与系统状态',
+    annotations: { readOnlyHint: true },
     description:
       'Read the global configuration (PLUGIN_DATA/config.json), the resolved effective settings (default agent, timeout, per-agent defaults, custom agents, configuredDefaultUnavailable and installedAgents), detect all built-in and custom CLI agents (install status, executable path, version, capabilities and optionally available models), and return a lightweight local resource snapshot in "system" (free/total memory, CPU count, active tasks, recommendedMaxParallel and availableParallelSlots) for deciding how many agents can run in parallel.',
     inputSchema: {
@@ -82,6 +98,8 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'set_config',
+    title: '更新 AGY Pilot 全局配置',
+    annotations: { readOnlyHint: false, idempotentHint: true },
     description:
       'Validate and persist global AGY Pilot settings. Can set the default agent, timeout and per-agent defaults (defaultModel, defaultMode, effort, extraArgs). Agent-level fields target "agent", or defaultAgent passed in the same call; the saved defaultAgent is never used implicitly. Empty defaultAgent clears it so zero-config auto-detection takes over.',
     inputSchema: {
@@ -123,6 +141,8 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'register_custom_agent',
+    title: '注册或更新自定义 CLI 智能体',
+    annotations: { readOnlyHint: false, idempotentHint: true },
     description:
       'Register or update a custom CLI agent definition. Placeholders available in argsTemplate/resumeArgsTemplate: {{prompt}}, {{promptFile}}, {{model}}, {{sessionId}}, {{workDir}}, {{mode}}. Providing resumeArgsTemplate enables native session resume. Omit "name" to default it to "id".',
     inputSchema: {
@@ -186,6 +206,8 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'remove_custom_agent',
+    title: '移除自定义 CLI 智能体',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     description:
       'Remove a registered custom agent from the global config. If defaultAgent points to it, the default is cleared so zero-config auto-detection takes over.',
     inputSchema: {
@@ -199,6 +221,8 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'dispatch_task',
+    title: '派发任务给 CLI 智能体',
+    annotations: { readOnlyHint: false, openWorldHint: true },
     description:
       'Dispatch a task to a CLI coding agent. Routes to args.agent, otherwise the configured defaultAgent (if unavailable it fails with a structured error listing installed candidates and never silently switches engines), otherwise (zero-config) the first installed agent. Resolves model/mode/effort from call args over per-agent config. Task execution has no timeout limit by default (timeoutSeconds 0); pass a positive timeoutSeconds to cap it. Waits up to waitSeconds (default 120s, max 150s) to stay safely under Antigravity 3-minute MCP timeout: fast tasks return the full result directly; longer tasks return status="running" with a taskId so you can continue waiting via wait_task without losing work.',
     inputSchema: {
@@ -244,8 +268,10 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'resume_task',
+    title: '续跑会话并返工',
+    annotations: { readOnlyHint: false, openWorldHint: true },
     description:
-      'Resume an existing agent session (rework round) by sessionId. Looks up the original agent, workDir, mode and model from the session store and passes the incremental prompt. Task execution has no timeout limit by default (timeoutSeconds 0); pass a positive timeoutSeconds to cap it. Waits up to waitSeconds (default 120s, max 150s); if still running, returns status="running" with a taskId to continue via wait_task. Fails with a clear error if the agent does not support native session resume.',
+      'Resume an existing agent session (rework round) by sessionId. Looks up the original agent, workDir, mode and model from the session store and passes the incremental prompt. Hard guardrails reject rework past 2 rounds (turns >= 3 -> rework_limit_exceeded) or a concurrent active task on the same session, reject a changed workDir (resume_workdir_mismatch), and block silent permission escalation above the original mode (resume_mode_escalation_blocked). Task execution has no timeout limit by default (timeoutSeconds 0); pass a positive timeoutSeconds to cap it. Waits up to waitSeconds (default 120s, max 150s); if still running, returns status="running" with a taskId to continue via wait_task. Fails with a clear error if the agent does not support native session resume.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -288,6 +314,8 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'wait_task',
+    title: '等待委派任务完成',
+    annotations: { readOnlyHint: true },
     description:
       'Wait for a running task started by dispatch_task or resume_task (or fetch its completed result). Blocks up to waitSeconds (default 120s, max 150s) and returns immediately when the CLI agent finishes; if still running when waitSeconds elapses, returns status="running" (isError=false) so you can call wait_task again without hitting Antigravity 3-minute MCP timeout.',
     inputSchema: {
@@ -309,6 +337,8 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'cancel_task',
+    title: '取消运行中的委派任务',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     description:
       'Cancel an in-flight task started by dispatch_task or resume_task, terminating its process tree and returning the final structured summary. Safe to call on already-finished tasks.',
     inputSchema: {
@@ -325,8 +355,10 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'list_tasks',
+    title: '查询委派任务历史',
+    annotations: { readOnlyHint: true },
     description:
-      'Read-only history query for AGY Pilot delegations: merges currently running in-memory tasks with persisted tasks from tasks.json (deduped by taskId), sorted by updatedAt descending. Returns a compact Markdown list plus structured JSON { count, tasks } without full result bodies. Supports filtering by status, agent and workDir.',
+      'Read-only history query for AGY Pilot delegations: merges currently running in-memory tasks with persisted tasks from tasks.json (deduped by taskId), sorted by updatedAt descending. Returns a compact Markdown list plus structured JSON { count, tasks } without full result bodies. Supports filtering by status, agent and workDir. Pass includeOutput: true to attach a short (up to 2000 chars) outputSnippet per task showing the latest live output or last output snippet.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -351,12 +383,20 @@ export const TOOL_DEFINITIONS = [
           description:
             'Only return tasks for this working directory (normalized; case-insensitive for Windows paths).',
         },
+        includeOutput: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Attach an outputSnippet (up to 2000 chars) to each task, preferring the tail of in-process live output and falling back to the persisted last output snippet. Default false keeps the response lightweight and omits result bodies.',
+        },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'list_sessions',
+    title: '查询智能体会话历史',
+    annotations: { readOnlyHint: true },
     description:
       'Read-only history query for AGY Pilot agent sessions recorded in sessions.json. Returns a compact Markdown list plus structured JSON { count, sessions } sorted by updatedAt descending. Supports filtering by agent and workDir.',
     inputSchema: {
@@ -484,6 +524,48 @@ function resolveWorktree(value, adapter) {
   return normalized;
 }
 
+function realPathOrResolved(target) {
+  const resolved = path.resolve(target);
+  try {
+    if (typeof fs.realpathSync.native === 'function') return fs.realpathSync.native(resolved);
+    return fs.realpathSync(resolved);
+  } catch {
+    try {
+      return fs.realpathSync(resolved);
+    } catch {
+      return resolved;
+    }
+  }
+}
+
+function isPathInsideDir(parentDir, targetPath) {
+  if (typeof parentDir !== 'string' || !parentDir.trim()) return false;
+  if (typeof targetPath !== 'string' || !targetPath.trim()) return false;
+  const parent = realPathOrResolved(parentDir);
+  const target = realPathOrResolved(targetPath);
+  const win = process.platform === 'win32';
+  const parentCmp = win ? parent.toLowerCase() : parent;
+  const targetCmp = win ? target.toLowerCase() : target;
+  let rel = '';
+  try {
+    rel = path.relative(parentCmp, targetCmp);
+  } catch {
+    return false;
+  }
+  if (rel === '') return true;
+  if (path.isAbsolute(rel)) return false;
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !rel.startsWith('../');
+}
+
+function allowedPromptDirs(workDir) {
+  const dirs = [workDir, os.tmpdir(), path.join(os.homedir(), '.gemini')];
+  for (const key of ['AGY_PILOT_DATA_DIR', 'PLUGIN_DATA']) {
+    const value = process.env[key];
+    if (typeof value === 'string' && value.trim()) dirs.push(value.trim());
+  }
+  return dirs.filter((dir) => typeof dir === 'string' && dir.trim());
+}
+
 function loadPrompt(args, workDir) {
   const prompt = typeof args.prompt === 'string' ? args.prompt : '';
   const promptFile = typeof args.promptFile === 'string' ? args.promptFile.trim() : '';
@@ -494,7 +576,22 @@ function loadPrompt(args, workDir) {
     throw new Error('Provide exactly one of "prompt" or "promptFile", not both.');
   }
   if (promptFile) {
-    const resolved = path.isAbsolute(promptFile) ? promptFile : path.resolve(workDir, promptFile);
+    const absolute = path.isAbsolute(promptFile);
+    const resolved = absolute ? path.resolve(promptFile) : path.resolve(workDir, promptFile);
+    if (!absolute) {
+      if (!isPathInsideDir(workDir, resolved)) {
+        throw new Error(
+          `promptFile must stay inside workDir (path traversal blocked): ${promptFile}`
+        );
+      }
+    } else {
+      const permitted = allowedPromptDirs(workDir).some((dir) => isPathInsideDir(dir, resolved));
+      if (!permitted) {
+        throw new Error(
+          `promptFile is outside the allowed directories (workDir, temp dir, ~/.gemini or data dir): ${resolved}`
+        );
+      }
+    }
     let stat;
     try {
       stat = fs.statSync(resolved);
@@ -557,6 +654,7 @@ function formatSummaryText(summary, label) {
     `duration_ms: ${summary.durationMs}`,
     `log_file: ${summary.logFile || '(not written)'}`,
   ];
+  if (summary.liveLogFile) lines.push(`live_log_file: ${summary.liveLogFile}`);
   if (summary.cancelled) lines.push('cancelled: true');
   if (summary.error) lines.push(`error: ${summary.error}`);
   lines.push('--- RESULT ---');
@@ -564,6 +662,36 @@ function formatSummaryText(summary, label) {
   lines.push('--- STRUCTURED JSON ---');
   lines.push(JSON.stringify(summary, null, 2));
   return lines.join('\n');
+}
+
+function formatLivenessText(liveness) {
+  if (!liveness || typeof liveness !== 'object') return '';
+  const state =
+    typeof liveness.state === 'string' && liveness.state
+      ? liveness.state
+      : liveness.alive === false
+        ? 'dead'
+        : 'idle';
+  const details = [];
+  if (Number.isFinite(liveness.childCount) && liveness.childCount >= 0) {
+    const count = Math.floor(liveness.childCount);
+    const children = Array.isArray(liveness.activeChildren)
+      ? liveness.activeChildren
+          .filter((c) => typeof c === 'string' && c.trim())
+          .map((c) => c.trim())
+      : [];
+    details.push(`children=${count}${children.length ? ` [${children.join(', ')}]` : ''}`);
+  }
+  if (
+    liveness.cpuDeltaMs !== null &&
+    liveness.cpuDeltaMs !== undefined &&
+    Number.isFinite(liveness.cpuDeltaMs)
+  ) {
+    details.push(`cpu_delta_ms=${liveness.cpuDeltaMs}`);
+  }
+  if (liveness.available === false) details.push('probe=unavailable');
+  if (liveness.alive === false) details.push('alive=false');
+  return details.length ? `${state} (${details.join(', ')})` : state;
 }
 
 function formatRunningText(snapshot) {
@@ -589,10 +717,29 @@ function formatRunningText(snapshot) {
     `stdout_bytes: ${snapshot.stdoutBytes}`,
     `stderr_bytes: ${snapshot.stderrBytes}`,
     `last_output_at: ${snapshot.lastOutputAt || '(none yet)'}`,
+    `last_output_snippet: ${snapshot.lastOutputSnippet || '(none yet)'}`,
+    `output_mode: ${snapshot.outputMode || 'buffered'}`,
+  ];
+  if (snapshot.currentAction) lines.push(`current_action: ${snapshot.currentAction}`);
+  if (Number.isFinite(snapshot.stepCount) && snapshot.stepCount > 0) {
+    lines.push(`step_count: ${Math.floor(snapshot.stepCount)}`);
+  }
+  if (snapshot.liveness && typeof snapshot.liveness === 'object') {
+    lines.push(`liveness: ${formatLivenessText(snapshot.liveness)}`);
+  }
+  const isStalled =
+    snapshot.stalled === true ||
+    (snapshot.liveness && typeof snapshot.liveness === 'object' && snapshot.liveness.state === 'stalled');
+  lines.push(`stalled: ${isStalled}`);
+  if (isStalled && Number.isFinite(snapshot.stalledSeconds)) {
+    lines.push(`stalled_seconds: ${Math.floor(snapshot.stalledSeconds)}`);
+  }
+  if (snapshot.liveLogFile) lines.push(`live_log_file: ${snapshot.liveLogFile}`);
+  lines.push(
     `next_action: Task is still running (NOT an error). Call wait_task with {"taskId": "${snapshot.taskId}"} to continue waiting, or cancel_task to abort.`,
     '--- STRUCTURED JSON ---',
-    JSON.stringify(snapshot, null, 2),
-  ];
+    JSON.stringify(snapshot, null, 2)
+  );
   return lines.join('\n');
 }
 
@@ -601,10 +748,19 @@ export function createToolExecutor({
   version = '0.4.0',
   name = 'agy-pilot',
   progressIntervalMs,
+  outputHeartbeatMs,
 } = {}) {
   const resolvedDataDir = resolveDataDir(dataDir);
   const ctx = { dataDir: resolvedDataDir, version, name };
-  const taskManager = createTaskManager({ dataDir: resolvedDataDir, progressIntervalMs });
+  const taskManager = createTaskManager({
+    dataDir: resolvedDataDir,
+    progressIntervalMs,
+    outputHeartbeatMs,
+  });
+
+  function getSystemSnapshot() {
+    return computeSystemResources({ activeTasks: taskManager.activeCount() });
+  }
 
   async function handleGetConfig(args) {
     if (args.includeModels !== undefined && typeof args.includeModels !== 'boolean') {
@@ -618,7 +774,7 @@ export function createToolExecutor({
     return {
       text: jsonText({
         ...buildStatusPayload(read, { active, agents }),
-        system: computeSystemResources({ activeTasks: taskManager.activeCount() }),
+        system: getSystemSnapshot(),
       }),
       isError: false,
     };
@@ -688,6 +844,14 @@ export function createToolExecutor({
       }),
       isError: false,
     };
+  }
+
+  function formatWaitResult(waited) {
+    if (waited.running) {
+      return { text: formatRunningText(waited.snapshot), isError: false };
+    }
+    const summary = waited.summary;
+    return { text: formatSummaryText(summary, waited.label), isError: !summary.ok };
   }
 
   async function handleDispatchTask(args, context) {
@@ -792,10 +956,7 @@ export function createToolExecutor({
       signal: context?.signal,
       onProgress: context?.sendProgress,
     });
-    if (waited.running) {
-      return { text: formatRunningText(waited.snapshot), isError: false };
-    }
-    return { text: formatSummaryText(waited.summary, waited.label), isError: !waited.summary.ok };
+    return formatWaitResult(waited);
   }
 
   async function handleResumeTask(args, context) {
@@ -806,6 +967,33 @@ export function createToolExecutor({
       throw new Error(
         `Session "${requested}" was not found in ${sessionsFilePath(ctx.dataDir)}. Only sessions created by dispatch_task in this data directory can be resumed.`
       );
+    }
+    const previousTurns = Number.isFinite(previous.turns) ? previous.turns : 1;
+    const activeForSession = taskManager.hasActiveTaskForSession(requested);
+    if (activeForSession || previousTurns >= MAX_SESSION_TURNS) {
+      const message = activeForSession
+        ? `Session "${requested}" already has an active running task; wait for it to finish before resuming again.`
+        : `Session "${requested}" has already used ${Math.max(0, previousTurns - 1)} rework rounds (turns=${previousTurns}, max rework rounds ${MAX_REWORK_ROUNDS}). Rework limit exceeded; stop and notify the user instead of retrying.`;
+      return structuredToolError({
+        error: 'rework_limit_exceeded',
+        sessionId: requested,
+        turns: previousTurns,
+        maxReworkRounds: MAX_REWORK_ROUNDS,
+        message,
+      });
+    }
+    const requestedWorkDir = typeof args.workDir === 'string' ? args.workDir.trim() : '';
+    if (
+      requestedWorkDir &&
+      normalizePathForCompare(args.workDir) !== normalizePathForCompare(previous.workDir)
+    ) {
+      return structuredToolError({
+        error: 'resume_workdir_mismatch',
+        sessionId: requested,
+        expectedWorkDir: previous.workDir,
+        requestedWorkDir: args.workDir,
+        message: `Resume workDir mismatch: session "${requested}" is locked to "${previous.workDir}", but "${args.workDir}" was requested. Resume the original workspace or notify the user.`,
+      });
     }
     const explicitAgent = (optString(args, 'agent') || '').trim();
     if (explicitAgent && explicitAgent !== previous.agent) {
@@ -844,6 +1032,23 @@ export function createToolExecutor({
       fallback: previous.mode || agentCfg.defaultMode || adapter.defaultMode || 'edit',
       field: 'mode',
     });
+    if (args.mode !== undefined && args.mode !== null && args.mode !== '') {
+      const currentRank = MODE_RANKS[previous.mode];
+      const requestedRank = MODE_RANKS[mode];
+      if (
+        Number.isInteger(currentRank) &&
+        Number.isInteger(requestedRank) &&
+        requestedRank > currentRank
+      ) {
+        return structuredToolError({
+          error: 'resume_mode_escalation_blocked',
+          sessionId: requested,
+          currentMode: previous.mode,
+          requestedMode: args.mode,
+          message: `Resume cannot escalate permission mode from "${previous.mode}" to "${args.mode}". Resume with the same or a lower mode, or ask the user to explicitly authorize a new dispatch_task session.`,
+        });
+      }
+    }
     const model = pickNonEmpty(optString(args, 'model'), previous.model, agentCfg.defaultModel, adapter.defaultModel);
     const effort = normalizeEffort(args.effort, { fallback: agentCfg.effort, field: 'effort' });
     const extraArgs = [...agentCfg.extraArgs, ...normalizeExtraArgs(args.extraArgs)];
@@ -886,10 +1091,7 @@ export function createToolExecutor({
       signal: context?.signal,
       onProgress: context?.sendProgress,
     });
-    if (waited.running) {
-      return { text: formatRunningText(waited.snapshot), isError: false };
-    }
-    return { text: formatSummaryText(waited.summary, waited.label), isError: !waited.summary.ok };
+    return formatWaitResult(waited);
   }
 
   async function handleWaitTask(args, context) {
@@ -908,10 +1110,7 @@ export function createToolExecutor({
       signal: context?.signal,
       onProgress: context?.sendProgress,
     });
-    if (waited.running) {
-      return { text: formatRunningText(waited.snapshot), isError: false };
-    }
-    return { text: formatSummaryText(waited.summary, waited.label), isError: !waited.summary.ok };
+    return formatWaitResult(waited);
   }
 
   async function handleCancelTask(args) {
@@ -941,12 +1140,44 @@ export function createToolExecutor({
       if (Number.isFinite(t.exitCode)) detail.push(`exitCode=${t.exitCode}`);
       if (typeof t.timedOut === 'boolean') detail.push(`timedOut=${t.timedOut}`);
       if (typeof t.isError === 'boolean') detail.push(`isError=${t.isError}`);
+      if (Number.isFinite(t.pid)) detail.push(`pid=${t.pid}`);
+      if (Number.isFinite(t.stdoutBytes)) detail.push(`stdoutBytes=${t.stdoutBytes}`);
+      if (Number.isFinite(t.stderrBytes)) detail.push(`stderrBytes=${t.stderrBytes}`);
+      if (t.lastOutputAt) detail.push(`lastOutputAt=${t.lastOutputAt}`);
+      const running = t.status === 'running';
+      if (t.outputMode) detail.push(`outputMode=${t.outputMode}`);
+      if (running || t.currentAction) detail.push(`currentAction=${t.currentAction || ''}`);
+      if (Array.isArray(t.recentActions) && (running || t.recentActions.length)) {
+        const actions = t.recentActions
+          .map((a) => (typeof a === 'string' ? a : a && typeof a.action === 'string' ? a.action : ''))
+          .filter(Boolean);
+        detail.push(`recentActions=${actions.length ? actions.join(' > ') : '(none)'}`);
+      }
+      if (Number.isFinite(t.stepCount) && (running || t.stepCount > 0)) {
+        detail.push(`stepCount=${Math.floor(t.stepCount)}`);
+      }
+      if (t.liveness && typeof t.liveness === 'object') {
+        detail.push(`liveness=${formatLivenessText(t.liveness)}`);
+      } else if (running) {
+        detail.push('liveness=(pending)');
+      }
+      if (typeof t.stalled === 'boolean') detail.push(`stalled=${t.stalled}`);
+      if (Number.isFinite(t.stalledSeconds) && (running || t.stalledSeconds > 0)) {
+        detail.push(`stalledSeconds=${Math.floor(t.stalledSeconds)}`);
+      }
       if (t.costUsd !== undefined) detail.push(`costUsd=${t.costUsd}`);
       if (t.logFile) detail.push(`logFile=${t.logFile}`);
+      if (t.liveLogFile) detail.push(`liveLogFile=${t.liveLogFile}`);
       if (t.updatedAt) detail.push(`updatedAt=${t.updatedAt}`);
       if (detail.length) lines.push(`  ${detail.join(' · ')}`);
+      if (t.lastOutputSnippet) {
+        lines.push(`  lastOutputSnippet: ${String(t.lastOutputSnippet).replace(/\s+/g, ' ').slice(0, 200)}`);
+      }
       if (t.error) {
         lines.push(`  error: ${String(t.error).replace(/\s+/g, ' ').slice(0, 240)}`);
+      }
+      if (t.outputSnippet) {
+        lines.push(`  outputSnippet: ${String(t.outputSnippet).replace(/\s+/g, ' ').slice(0, 400)}`);
       }
     }
     lines.push('--- STRUCTURED JSON ---');
@@ -975,8 +1206,37 @@ export function createToolExecutor({
     return lines.join('\n');
   }
 
+  function resolveOutputSnippet(taskId, task) {
+    let detail = null;
+    try {
+      detail = taskManager.getTaskDetail(taskId);
+    } catch {
+      detail = null;
+    }
+    const candidates = [
+      detail && typeof detail.liveOutput === 'string' ? detail.liveOutput : '',
+      detail && typeof detail.lastOutputSnippet === 'string' ? detail.lastOutputSnippet : '',
+      task && typeof task.lastOutputSnippet === 'string' ? task.lastOutputSnippet : '',
+      detail && typeof detail.result === 'string' ? detail.result : '',
+      detail && typeof detail.error === 'string' ? detail.error : '',
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate === 'string' && candidate.trim()) {
+        const text = candidate.replace(/\s+$/, '');
+        return text.length > OUTPUT_SNIPPET_MAX_CHARS
+          ? text.slice(text.length - OUTPUT_SNIPPET_MAX_CHARS)
+          : text;
+      }
+    }
+    return '';
+  }
+
   async function handleListTasks(args) {
     const limit = normalizePositiveNumber(args.limit, { fallback: 20, field: 'limit', max: 100 });
+    if (args.includeOutput !== undefined && typeof args.includeOutput !== 'boolean') {
+      throw new Error('"includeOutput" must be a boolean.');
+    }
+    const includeOutput = args.includeOutput === true;
     let status;
     if (args.status !== undefined && args.status !== null && args.status !== '') {
       if (typeof args.status !== 'string') throw new Error('"status" must be a string.');
@@ -995,8 +1255,11 @@ export function createToolExecutor({
       agent: agent && agent.trim() ? agent.trim() : undefined,
       workDir: workDir && workDir.trim() ? workDir.trim() : undefined,
     });
-    const payload = { count: tasks.length, tasks };
-    return { text: formatTaskListText(tasks, payload), isError: false };
+    const outputTasks = includeOutput
+      ? tasks.map((t) => ({ ...t, outputSnippet: resolveOutputSnippet(t.taskId, t) }))
+      : tasks;
+    const payload = { count: outputTasks.length, tasks: outputTasks };
+    return { text: formatTaskListText(outputTasks, payload), isError: false };
   }
 
   async function handleListSessions(args) {
@@ -1034,11 +1297,24 @@ export function createToolExecutor({
 
   return {
     definitions: TOOL_DEFINITIONS,
+    taskManager,
     shutdown: () => taskManager.shutdown(),
+    activeTaskCount: () => taskManager.activeCount(),
+    getSystemSnapshot,
+    getTaskDetail: (taskId) => taskManager.getTaskDetail(taskId),
+    hasActiveTaskForSession: (sessionId) => taskManager.hasActiveTaskForSession(sessionId),
     async callTool(toolName, rawArgs = {}, context = {}) {
       const handler = handlers[toolName];
       if (!handler) {
         return { content: [{ type: 'text', text: `Unknown tool: ${toolName}` }], isError: true };
+      }
+      if (GUARDED_TOOL_NAMES.has(toolName) && process.env.AGY_PILOT_WORKER === '1') {
+        const blocked = structuredToolError({
+          error: 'recursive_delegation_blocked',
+          tool: toolName,
+          message: `Recursive delegation blocked: AGY_PILOT_WORKER=1 marks this process as a delegated worker, so "${toolName}" cannot be called. Complete the assigned task directly instead of dispatching or managing other agents.`,
+        });
+        return { content: [{ type: 'text', text: blocked.text }], isError: true };
       }
       if (rawArgs !== undefined && (rawArgs === null || typeof rawArgs !== 'object' || Array.isArray(rawArgs))) {
         return {
